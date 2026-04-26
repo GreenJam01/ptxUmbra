@@ -23,6 +23,7 @@
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
+#include <algorithm>
 #include <unordered_set>
 #include <functional>
 
@@ -89,6 +90,7 @@ struct PrintTranslator : OperatorTranslator {
 #include "../operators/scan_translator.hpp"
 #include "../operators/select_translator.hpp"
 #include "../operators/hash_join_translator.hpp"
+#include "../operators/aggregate_translator.hpp"
 
 static void deleteOperatorTree(OperatorTranslator* op,
                                std::unordered_set<OperatorTranslator*>& seen) {
@@ -100,6 +102,8 @@ static void deleteOperatorTree(OperatorTranslator* op,
     } else if (auto* hj = dynamic_cast<HashJoinTranslator*>(op)) {
         deleteOperatorTree(hj->buildSideOp(), seen);
         deleteOperatorTree(hj->probeSideOp(), seen);
+    } else if (auto* agg = dynamic_cast<AggregateTranslator*>(op)) {
+        deleteOperatorTree(agg->childOp(), seen);
     }
 
     delete op;
@@ -122,6 +126,11 @@ static void printOperatorTree(OperatorTranslator* op, std::ostream& out,
         printOperatorTree(hj->buildSideOp(), out,
                           childPrefix + "  ├─ ", childPrefix + "  │  ");
         printOperatorTree(hj->probeSideOp(), out,
+                          childPrefix + "  └─ ", childPrefix + "     ");
+    } else if (auto* agg = dynamic_cast<AggregateTranslator*>(op)) {
+        out << prefix << "Aggregate  [" << agg->numAggSpecs() << " agg(s), "
+            << agg->numGroupSpecs() << " group key(s)]\n";
+        printOperatorTree(agg->childOp(), out,
                           childPrefix + "  └─ ", childPrefix + "     ");
     } else {
         out << prefix << "Operator\n";
@@ -237,6 +246,25 @@ QueryResult runQuery(const std::string& sql,
     QueryResult qr;
     qr.columnNames = plan.columnNames;
     qr.rows        = std::move(printer.rows);
+
+    // Apply DISTINCT (sort + unique)
+    if (plan.distinct) {
+        std::sort(qr.rows.begin(), qr.rows.end());
+        qr.rows.erase(std::unique(qr.rows.begin(), qr.rows.end()), qr.rows.end());
+    }
+
+    // Apply ORDER BY
+    if (!plan.orderByIndices.empty()) {
+        auto& ord = plan.orderByIndices;
+        std::stable_sort(qr.rows.begin(), qr.rows.end(),
+            [&ord](const std::vector<int64_t>& a, const std::vector<int64_t>& b) {
+                for (auto [col, desc] : ord) {
+                    if (a[col] != b[col])
+                        return desc ? (a[col] > b[col]) : (a[col] < b[col]);
+                }
+                return false;
+            });
+    }
 
     // Apply LIMIT
     if (stmt.limit >= 0 && (int64_t)qr.rows.size() > stmt.limit)

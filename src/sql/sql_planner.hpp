@@ -14,6 +14,7 @@
 #include "../operators/scan_translator.hpp"
 #include "../operators/select_translator.hpp"
 #include "../operators/hash_join_translator.hpp"
+#include "../operators/aggregate_translator.hpp"
 
 #include <string>
 #include <vector>
@@ -22,9 +23,11 @@
 
 // ─── Result of planning ───────────────────────────────────────────────────────
 struct PlanResult {
-    OperatorTranslator* root;    // the top-most operator (consumer feeds here)
-    std::vector<IU*>    outputIUs;  // IUs in SELECT list order
-    std::vector<std::string> columnNames;  // display names for output cols
+    OperatorTranslator* root;             // the top-most operator (consumer feeds here)
+    std::vector<IU*>    outputIUs;        // IUs in SELECT list order
+    std::vector<std::string> columnNames; // display names for output cols
+    std::vector<std::pair<int,bool>> orderByIndices;  // (col index, isDesc)
+    bool distinct = false;
 };
 
 class QueryPlanner {
@@ -45,23 +48,26 @@ private:
     // alias → table name (for * expansion)
     std::unordered_map<std::string, const InMemoryTable*> aliasTables;
 
+    // Maps AggFuncExpr* → output IU (populated during GROUP BY planning)
+    std::unordered_map<const AggFuncExpr*, IU*> aggOutputMap;
+    // Maps scan IU → group-key output IU (for post-agg column resolution)
+    std::unordered_map<IU*, IU*> groupKeyRemap;
+
     // Resolve a ColumnRef to an IU.
     // If tableAlias is empty, tries all scans.
     IU* resolveColumn(const ColumnRef& ref) const;
-
     // Find which alias owns a ColumnRef.
     std::string resolveAlias(const ColumnRef& ref) const;
 
     // Collect top-level AND conjuncts from an expression.
     static void flattenAnd(const Expr* e, std::vector<const Expr*>& out);
-
-    // Classify one conjunct.
-    // Returns the set of aliases it references.
+    // Returns the set of aliases referenced by a conjunct.
     static std::vector<std::string> conjunctAliases(const Expr* e);
-
     // Collect aliases referenced in an expression.
     static void collectAliases(const Expr* e, std::vector<std::string>& out);
+    static void collectAggFuncs(const Expr* e, std::vector<const AggFuncExpr*>& out);
 
     // Emit IR code for an expression given the current ConsumerScope.
     SQLValue evalExpr(const Expr* e, ConsumerScope& scope);
 };
+

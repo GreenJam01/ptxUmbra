@@ -3,8 +3,7 @@
 //
 // Design:
 //   - All column values are int64_t (SQL integer type)
-//   - String columns are interned: each unique string gets a stable integer ID
-//     (IDs are 1-based; 0 = NULL / unknown)
+//   - String columns are interned: FNV-1a hash of the string value
 //   - Header row determines column names
 //   - Blank cells and non-numeric values use the string intern table
 //   - Returns the loaded table + a string dictionary for display
@@ -19,32 +18,43 @@
 #include <cstdint>
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 
-// String interning dictionary: string → int64_t ID (1-based)
+// FNV-1a 64-bit hash
+static inline uint64_t fnv1a_hash64(const std::string& s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+// String interning dictionary: string → FNV-1a hash (stable across loads)
 struct StringDict {
     std::unordered_map<std::string, int64_t> strToId;
-    std::vector<std::string> idToStr;  // idToStr[id-1] = string
+    std::unordered_map<int64_t, std::string> idToStr;
 
     int64_t intern(const std::string& s) {
         auto it = strToId.find(s);
         if (it != strToId.end()) return it->second;
-        int64_t id = static_cast<int64_t>(idToStr.size()) + 1;
-        strToId[s] = id;
-        idToStr.push_back(s);
-        return id;
+        int64_t h = static_cast<int64_t>(fnv1a_hash64(s));
+        strToId[s] = h;
+        idToStr[h] = s;
+        return h;
     }
 
     const std::string& lookup(int64_t id) const {
         static const std::string empty = "(null)";
-        if (id < 1 || id > (int64_t)idToStr.size()) return empty;
-        return idToStr[id - 1];
+        auto it = idToStr.find(id);
+        return it != idToStr.end() ? it->second : empty;
     }
 };
 
 // Result of loading a CSV
 struct CSVTable {
     InMemoryTable  table;
-    StringDict     strings;   // per-column string dictionaries
+    StringDict     strings;       // per-table string dictionary
     // Which columns are string (non-numeric) type
     std::vector<bool> isStringCol;
 };
@@ -96,6 +106,21 @@ static inline bool tryParseInt(const std::string& s, int64_t& out) {
     }
 }
 
+// Try to parse a string as a decimal (must have a '.' and digits only).
+// Returns true only for values like "15.23", not integers like "24".
+static inline bool tryParseDouble(const std::string& s, double& out) {
+    if (s.empty()) return false;
+    bool hasDigit = false, hasDot = false;
+    size_t start = (s[0] == '-' || s[0] == '+') ? 1 : 0;
+    for (size_t i = start; i < s.size(); ++i) {
+        if (std::isdigit((unsigned char)s[i])) { hasDigit = true; }
+        else if (s[i] == '.' && !hasDot) { hasDot = true; }
+        else return false;
+    }
+    if (!hasDigit || !hasDot) return false;
+    try { out = std::stod(s); return true; } catch (...) { return false; }
+}
+
 // Load a CSV file. The first row must be a header.
 // tableName: the SQL table name to use.
 // Returns a CSVTable with the loaded data.
@@ -139,6 +164,7 @@ inline CSVTable loadCSV(const std::string& path, const std::string& tableName) {
 
     size_t typeCheckRows = 0;
     std::vector<bool> sawNonInt(numCols, false);
+    std::vector<bool> sawDecimal(numCols, false);
 
     while (std::getline(file, line)) {
         if (line.empty() || line == "\r") continue;
@@ -149,10 +175,14 @@ inline CSVTable loadCSV(const std::string& path, const std::string& tableName) {
 
         if (typeCheckRows < 200) {
             for (size_t c = 0; c < numCols; ++c) {
-                int64_t dummy;
-                if (!rawRows.back()[c].empty() &&
-                    !tryParseInt(rawRows.back()[c], dummy))
+                const std::string& cell = rawRows.back()[c];
+                if (cell.empty()) continue;
+                int64_t dummy; double ddummy;
+                if (tryParseDouble(cell, ddummy)) {
+                    sawDecimal[c] = true;
+                } else if (!tryParseInt(cell, dummy)) {
                     sawNonInt[c] = true;
+                }
             }
             ++typeCheckRows;
         }
@@ -161,7 +191,13 @@ inline CSVTable loadCSV(const std::string& path, const std::string& tableName) {
     // Assign column types
     for (size_t c = 0; c < numCols; ++c) {
         result.isStringCol[c] = sawNonInt[c];
-        tbl.columnTypes.push_back(SQLType::Integer);
+        if (sawNonInt[c]) {
+            tbl.columnTypes.push_back(SQLType::Varchar);
+        } else if (sawDecimal[c]) {
+            tbl.columnTypes.push_back(SQLType::Double);
+        } else {
+            tbl.columnTypes.push_back(SQLType::Integer);
+        }
     }
 
     // Pass 2: fill columns
@@ -173,8 +209,13 @@ inline CSVTable loadCSV(const std::string& path, const std::string& tableName) {
         for (size_t c = 0; c < numCols; ++c) {
             const std::string& cell = rawRows[row][c];
             if (result.isStringCol[c]) {
-                tbl.columns[c][row] = cell.empty() ? 0
-                                                    : result.strings.intern(cell);
+                tbl.columns[c][row] = cell.empty() ? 0 : result.strings.intern(cell);
+            } else if (tbl.columnTypes[c] == SQLType::Double) {
+                double d = 0.0;
+                tryParseDouble(cell, d);
+                int64_t bits;
+                std::memcpy(&bits, &d, sizeof(bits));
+                tbl.columns[c][row] = bits;
             } else {
                 int64_t v = 0;
                 tryParseInt(cell, v);
@@ -185,3 +226,4 @@ inline CSVTable loadCSV(const std::string& path, const std::string& tableName) {
 
     return result;
 }
+

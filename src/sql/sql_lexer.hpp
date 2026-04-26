@@ -15,9 +15,28 @@ enum class TokenKind {
     KW_AS,
     KW_LIMIT,
 
+    // New keywords
+    KW_BETWEEN,
+    KW_IN,
+    KW_LIKE,
+    KW_GROUP,
+    KW_ORDER,
+    KW_BY,
+    KW_HAVING,
+    KW_ASC,
+    KW_DESC,
+    KW_DISTINCT,
+    KW_SUM,
+    KW_COUNT,
+    KW_AVG,
+    KW_MIN,
+    KW_MAX,
+
     // Identifiers and literals
     IDENT,       // table/column names
     INT_LIT,     // integer literal
+    FLOAT_LIT,   // floating-point literal
+    STR_LIT,     // single-quoted string literal
 
     // Punctuation
     COMMA,       // ,
@@ -37,6 +56,8 @@ enum class TokenKind {
     // Arithmetic
     PLUS,        // +
     MINUS,       // -
+    SLASH,       // /
+    PERCENT,     // %
 
     // Special
     SEMICOLON,   // ;
@@ -46,11 +67,13 @@ enum class TokenKind {
 
 struct Token {
     TokenKind   kind;
-    std::string text;    // raw text (for IDENT)
-    int64_t     intVal;  // parsed value (for INT_LIT)
+    std::string text;     // raw text (for IDENT)
+    int64_t     intVal;   // parsed value (for INT_LIT)
+    double      floatVal; // parsed value (for FLOAT_LIT)
+    std::string strVal;   // raw string content (for STR_LIT)
 
-    Token(TokenKind k, std::string t = "", int64_t v = 0)
-        : kind(k), text(std::move(t)), intVal(v) {}
+    Token(TokenKind k, std::string t = "", int64_t v = 0, double fv = 0.0)
+        : kind(k), text(std::move(t)), intVal(v), floatVal(fv) {}
 };
 
 #include <vector>

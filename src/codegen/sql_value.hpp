@@ -5,6 +5,8 @@
 // "A SQLValue consists of a NULL indicator, the value, and a SQL type specifier."
 
 #include "codegen_types.hpp"
+#include <cstring>
+#include <cstdint>
 
 enum class SQLType {
     Integer,  // 32-bit
@@ -29,11 +31,37 @@ inline IRType sqlTypeToIR(SQLType t) {
     switch (t) {
         case SQLType::Integer: return IRType::Int64;
         case SQLType::BigInt:  return IRType::Int64;
-        case SQLType::Double:  return IRType::Double;
+        case SQLType::Double:  return IRType::Int64;   // stored as bitcast int64
         case SQLType::Varchar: return IRType::UInt64;  // stored as hash
         case SQLType::Bool:    return IRType::Bool;
     }
     return IRType::Int64;
+}
+
+// ─── Runtime helpers for float arithmetic ────────────────────────────────────
+// Float values are stored as bitcast int64_t (IEEE-754 double).
+// These are called via IRProgram::addCall() from generated code.
+namespace SQLRuntime {
+    inline double   i64_to_f64(int64_t v) { double d; std::memcpy(&d, &v, 8); return d; }
+    inline int64_t  f64_to_i64(double d)  { int64_t v; std::memcpy(&v, &d, 8); return v; }
+
+    static int64_t fadd(int64_t a, int64_t b) { return f64_to_i64(i64_to_f64(a) + i64_to_f64(b)); }
+    static int64_t fsub(int64_t a, int64_t b) { return f64_to_i64(i64_to_f64(a) - i64_to_f64(b)); }
+    static int64_t fmul(int64_t a, int64_t b) { return f64_to_i64(i64_to_f64(a) * i64_to_f64(b)); }
+    static int64_t fdiv(int64_t a, int64_t b) {
+        double db = i64_to_f64(b);
+        return db != 0.0 ? f64_to_i64(i64_to_f64(a) / db) : 0;
+    }
+    static int64_t fneg(int64_t a) { return f64_to_i64(-i64_to_f64(a)); }
+    static int64_t flt(int64_t a, int64_t b)  { return i64_to_f64(a) <  i64_to_f64(b) ? 1 : 0; }
+    static int64_t fle(int64_t a, int64_t b)  { return i64_to_f64(a) <= i64_to_f64(b) ? 1 : 0; }
+    static int64_t fgt(int64_t a, int64_t b)  { return i64_to_f64(a) >  i64_to_f64(b) ? 1 : 0; }
+    static int64_t fge(int64_t a, int64_t b)  { return i64_to_f64(a) >= i64_to_f64(b) ? 1 : 0; }
+    static int64_t feq(int64_t a, int64_t b)  { return i64_to_f64(a) == i64_to_f64(b) ? 1 : 0; }
+    static int64_t fne(int64_t a, int64_t b)  { return i64_to_f64(a) != i64_to_f64(b) ? 1 : 0; }
+    static int64_t idiv(int64_t a, int64_t b) { return b != 0 ? a / b : 0; }
+    static int64_t imod(int64_t a, int64_t b) { return b != 0 ? a % b : 0; }
+    static int64_t ineg(int64_t a) { return -a; }
 }
 
 // ─── SQLValue ─────────────────────────────────────────────────────────────────
@@ -57,51 +85,161 @@ struct SQLValue {
 
     // ── Arithmetic ─────────────────────────────────────────────────────────
     SQLValue add(const SQLValue& other) const {
-        IRValueRef r = ctx->emitBinary(Opcode::Add, IRType::Int64,
-                                        valueRef, other.valueRef);
-        return propagateNull2(*this, other, r, sqlType);
+        bool isFloat = (sqlType == SQLType::Double || other.sqlType == SQLType::Double);
+        SQLType rtype = isFloat ? SQLType::Double : sqlType;
+        IRValueRef r;
+        if (isFloat) {
+            r = ctx->prog.addCall(IRType::Int64,
+                reinterpret_cast<uint64_t>(SQLRuntime::fadd),
+                {valueRef, other.valueRef});
+        } else {
+            r = ctx->emitBinary(Opcode::Add, IRType::Int64, valueRef, other.valueRef);
+        }
+        return propagateNull2(*this, other, r, rtype);
     }
 
     SQLValue sub(const SQLValue& other) const {
-        IRValueRef r = ctx->emitBinary(Opcode::Sub, IRType::Int64,
-                                        valueRef, other.valueRef);
+        bool isFloat = (sqlType == SQLType::Double || other.sqlType == SQLType::Double);
+        SQLType rtype = isFloat ? SQLType::Double : sqlType;
+        IRValueRef r;
+        if (isFloat) {
+            r = ctx->prog.addCall(IRType::Int64,
+                reinterpret_cast<uint64_t>(SQLRuntime::fsub),
+                {valueRef, other.valueRef});
+        } else {
+            r = ctx->emitBinary(Opcode::Sub, IRType::Int64, valueRef, other.valueRef);
+        }
+        return propagateNull2(*this, other, r, rtype);
+    }
+
+    SQLValue mul(const SQLValue& other) const {
+        bool isFloat = (sqlType == SQLType::Double || other.sqlType == SQLType::Double);
+        SQLType rtype = isFloat ? SQLType::Double : sqlType;
+        IRValueRef r;
+        if (isFloat) {
+            r = ctx->prog.addCall(IRType::Int64,
+                reinterpret_cast<uint64_t>(SQLRuntime::fmul),
+                {valueRef, other.valueRef});
+        } else {
+            r = ctx->emitBinary(Opcode::Mul, IRType::Int64, valueRef, other.valueRef);
+        }
+        return propagateNull2(*this, other, r, rtype);
+    }
+
+    SQLValue div(const SQLValue& other) const {
+        bool isFloat = (sqlType == SQLType::Double || other.sqlType == SQLType::Double);
+        SQLType rtype = isFloat ? SQLType::Double : sqlType;
+        IRValueRef r;
+        if (isFloat) {
+            r = ctx->prog.addCall(IRType::Int64,
+                reinterpret_cast<uint64_t>(SQLRuntime::fdiv),
+                {valueRef, other.valueRef});
+        } else {
+            r = ctx->prog.addCall(IRType::Int64,
+                reinterpret_cast<uint64_t>(SQLRuntime::idiv),
+                {valueRef, other.valueRef});
+        }
+        return propagateNull2(*this, other, r, rtype);
+    }
+
+    SQLValue mod(const SQLValue& other) const {
+        IRValueRef r = ctx->prog.addCall(IRType::Int64,
+            reinterpret_cast<uint64_t>(SQLRuntime::imod),
+            {valueRef, other.valueRef});
         return propagateNull2(*this, other, r, sqlType);
+    }
+
+    SQLValue neg() const {
+        bool isFloat = (sqlType == SQLType::Double);
+        IRValueRef r;
+        if (isFloat) {
+            r = ctx->prog.addCall(IRType::Int64,
+                reinterpret_cast<uint64_t>(SQLRuntime::fneg),
+                {valueRef});
+        } else {
+            r = ctx->prog.addCall(IRType::Int64,
+                reinterpret_cast<uint64_t>(SQLRuntime::ineg),
+                {valueRef});
+        }
+        return propagateNull(r, sqlType);
     }
 
     // ── Comparisons (return Bool SQLValue) ────────────────────────────────
     SQLValue eq(const SQLValue& other) const {
-        IRValueRef r = ctx->emitBinary(Opcode::CmpEq, IRType::Bool,
-                                        valueRef, other.valueRef);
+        bool isFloat = (sqlType == SQLType::Double || other.sqlType == SQLType::Double);
+        IRValueRef r;
+        if (isFloat) {
+            r = ctx->prog.addCall(IRType::Int64,
+                reinterpret_cast<uint64_t>(SQLRuntime::feq),
+                {valueRef, other.valueRef});
+        } else {
+            r = ctx->emitBinary(Opcode::CmpEq, IRType::Bool, valueRef, other.valueRef);
+        }
         return propagateNull2(*this, other, r, SQLType::Bool);
     }
 
     SQLValue ne(const SQLValue& other) const {
-        IRValueRef r = ctx->emitBinary(Opcode::CmpNe, IRType::Bool,
-                                        valueRef, other.valueRef);
+        bool isFloat = (sqlType == SQLType::Double || other.sqlType == SQLType::Double);
+        IRValueRef r;
+        if (isFloat) {
+            r = ctx->prog.addCall(IRType::Int64,
+                reinterpret_cast<uint64_t>(SQLRuntime::fne),
+                {valueRef, other.valueRef});
+        } else {
+            r = ctx->emitBinary(Opcode::CmpNe, IRType::Bool, valueRef, other.valueRef);
+        }
         return propagateNull2(*this, other, r, SQLType::Bool);
     }
 
     SQLValue lt(const SQLValue& other) const {
-        IRValueRef r = ctx->emitBinary(Opcode::CmpLt, IRType::Bool,
-                                        valueRef, other.valueRef);
+        bool isFloat = (sqlType == SQLType::Double || other.sqlType == SQLType::Double);
+        IRValueRef r;
+        if (isFloat) {
+            r = ctx->prog.addCall(IRType::Int64,
+                reinterpret_cast<uint64_t>(SQLRuntime::flt),
+                {valueRef, other.valueRef});
+        } else {
+            r = ctx->emitBinary(Opcode::CmpLt, IRType::Bool, valueRef, other.valueRef);
+        }
         return propagateNull2(*this, other, r, SQLType::Bool);
     }
 
     SQLValue gt(const SQLValue& other) const {
-        IRValueRef r = ctx->emitBinary(Opcode::CmpGt, IRType::Bool,
-                                        valueRef, other.valueRef);
+        bool isFloat = (sqlType == SQLType::Double || other.sqlType == SQLType::Double);
+        IRValueRef r;
+        if (isFloat) {
+            r = ctx->prog.addCall(IRType::Int64,
+                reinterpret_cast<uint64_t>(SQLRuntime::fgt),
+                {valueRef, other.valueRef});
+        } else {
+            r = ctx->emitBinary(Opcode::CmpGt, IRType::Bool, valueRef, other.valueRef);
+        }
         return propagateNull2(*this, other, r, SQLType::Bool);
     }
 
     SQLValue le(const SQLValue& other) const {
-        IRValueRef r = ctx->emitBinary(Opcode::CmpLe, IRType::Bool,
-                                        valueRef, other.valueRef);
+        bool isFloat = (sqlType == SQLType::Double || other.sqlType == SQLType::Double);
+        IRValueRef r;
+        if (isFloat) {
+            r = ctx->prog.addCall(IRType::Int64,
+                reinterpret_cast<uint64_t>(SQLRuntime::fle),
+                {valueRef, other.valueRef});
+        } else {
+            r = ctx->emitBinary(Opcode::CmpLe, IRType::Bool, valueRef, other.valueRef);
+        }
         return propagateNull2(*this, other, r, SQLType::Bool);
     }
 
     SQLValue ge(const SQLValue& other) const {
-        IRValueRef r = ctx->emitBinary(Opcode::CmpGe, IRType::Bool,
-                                        valueRef, other.valueRef);
+        bool isFloat = (sqlType == SQLType::Double || other.sqlType == SQLType::Double);
+        IRValueRef r;
+        if (isFloat) {
+            r = ctx->prog.addCall(IRType::Int64,
+                reinterpret_cast<uint64_t>(SQLRuntime::fge),
+                {valueRef, other.valueRef});
+        } else {
+            r = ctx->emitBinary(Opcode::CmpGe, IRType::Bool, valueRef, other.valueRef);
+        }
         return propagateNull2(*this, other, r, SQLType::Bool);
     }
 
@@ -156,6 +294,13 @@ inline SQLValue makeBigIntSQLValue(CodegenContext& ctx, int64_t val) {
     return {r, NullRef, SQLType::BigInt, &ctx};
 }
 
+inline SQLValue makeDoubleSQLValue(CodegenContext& ctx, double val) {
+    int64_t bits;
+    std::memcpy(&bits, &val, sizeof(bits));
+    IRValueRef r = ctx.emitConstInt(bits, IRType::Int64);
+    return {r, NullRef, SQLType::Double, &ctx};
+}
+
 inline SQLValue makeNonNullSQLValue(IRValueRef valueRef, SQLType t,
                                      CodegenContext& ctx) {
     return {valueRef, NullRef, t, &ctx};
@@ -165,3 +310,4 @@ inline SQLValue makeNullableSQLValue(IRValueRef valueRef, IRValueRef nullRef,
                                       SQLType t, CodegenContext& ctx) {
     return {valueRef, nullRef, t, &ctx};
 }
+

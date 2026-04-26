@@ -40,6 +40,9 @@ public:
 
         SelectStmt stmt;
 
+        // Optional DISTINCT
+        stmt.distinct = tryConsume(TokenKind::KW_DISTINCT);
+
         // SELECT list
         stmt.selectList = parseSelectList();
 
@@ -50,6 +53,31 @@ public:
         // Optional WHERE
         if (tryConsume(TokenKind::KW_WHERE)) {
             stmt.whereExpr = parseOrExpr();
+        }
+
+        // Optional GROUP BY
+        if (tryConsume(TokenKind::KW_GROUP)) {
+            expect(TokenKind::KW_BY, "Expected BY after GROUP");
+            do {
+                stmt.groupByList.push_back(parseOrExpr());
+            } while (tryConsume(TokenKind::COMMA));
+        }
+
+        // Optional HAVING
+        if (tryConsume(TokenKind::KW_HAVING)) {
+            stmt.havingExpr = parseOrExpr();
+        }
+
+        // Optional ORDER BY
+        if (tryConsume(TokenKind::KW_ORDER)) {
+            expect(TokenKind::KW_BY, "Expected BY after ORDER");
+            do {
+                OrderByItem item;
+                item.expr = parseOrExpr();
+                item.desc = tryConsume(TokenKind::KW_DESC);
+                if (!item.desc) tryConsume(TokenKind::KW_ASC);
+                stmt.orderByList.push_back(std::move(item));
+            } while (tryConsume(TokenKind::COMMA));
         }
 
         // Optional LIMIT n
@@ -129,20 +157,83 @@ private:
         return lhs;
     }
 
-    // andExpr := compExpr ('AND' compExpr)*
+    // andExpr := notExpr ('AND' notExpr)*
     std::unique_ptr<Expr> parseAndExpr() {
-        auto lhs = parseCompExpr();
+        auto lhs = parseNotExpr();
         while (at(TokenKind::KW_AND)) {
             consume();
-            auto rhs = parseCompExpr();
+            auto rhs = parseNotExpr();
             lhs = makeBinOp(BinOpKind::And, std::move(lhs), std::move(rhs));
         }
         return lhs;
     }
 
-    // compExpr := addExpr [('='|'<>'|'<'|'>'|'<='|'>=') addExpr]
+    // notExpr := NOT notExpr | compExpr
+    std::unique_ptr<Expr> parseNotExpr() {
+        if (tryConsume(TokenKind::KW_NOT)) {
+            auto arg = parseNotExpr();
+            return makeUnaryOp(UnaryOpKind::Not, std::move(arg));
+        }
+        return parseCompExpr();
+    }
+
+    // compExpr := addExpr [NOT] [BETWEEN / IN / LIKE / comparison_op addExpr]
     std::unique_ptr<Expr> parseCompExpr() {
         auto lhs = parseAddExpr();
+
+        // Check for postfix NOT (before BETWEEN/IN/LIKE)
+        bool notKeyword = false;
+        if (at(TokenKind::KW_NOT)) {
+            notKeyword = true;
+            consume();
+        }
+
+        // BETWEEN lo AND hi
+        if (at(TokenKind::KW_BETWEEN)) {
+            consume();
+            auto lo = parseAddExpr();
+            expect(TokenKind::KW_AND, "Expected AND in BETWEEN");
+            auto hi = parseAddExpr();
+            auto e = std::make_unique<Expr>();
+            e->kind = ExprKind::Between;
+            e->between = std::make_unique<BetweenExpr>();
+            e->between->value   = std::move(lhs);
+            e->between->lo      = std::move(lo);
+            e->between->hi      = std::move(hi);
+            e->between->negated = notKeyword;
+            return e;
+        }
+
+        // IN (list)
+        if (at(TokenKind::KW_IN)) {
+            consume();
+            expect(TokenKind::LPAREN, "Expected '(' after IN");
+            auto e = std::make_unique<Expr>();
+            e->kind   = ExprKind::InList;
+            e->inList = std::make_unique<InListExpr>();
+            e->inList->value   = std::move(lhs);
+            e->inList->negated = notKeyword;
+            do {
+                e->inList->list.push_back(parseOrExpr());
+            } while (tryConsume(TokenKind::COMMA));
+            expect(TokenKind::RPAREN, "Expected ')' after IN list");
+            return e;
+        }
+
+        // LIKE (simplified: treat as equality)
+        if (at(TokenKind::KW_LIKE)) {
+            consume();
+            auto rhs = parsePrimary();
+            auto eq = makeBinOp(BinOpKind::Eq, std::move(lhs), std::move(rhs));
+            if (notKeyword) return makeUnaryOp(UnaryOpKind::Not, std::move(eq));
+            return eq;
+        }
+
+        if (notKeyword) {
+            throw std::runtime_error("Unexpected NOT before comparison operator");
+        }
+
+        // Regular comparison operators
         BinOpKind op;
         switch (peek().kind) {
         case TokenKind::EQ:  op = BinOpKind::Eq; break;
@@ -158,11 +249,26 @@ private:
         return makeBinOp(op, std::move(lhs), std::move(rhs));
     }
 
-    // addExpr := primaryExpr [('+' | '-') primaryExpr]*
+    // addExpr := mulExpr [('+' | '-') mulExpr]*
     std::unique_ptr<Expr> parseAddExpr() {
-        auto lhs = parsePrimary();
+        auto lhs = parseMulExpr();
         while (at(TokenKind::PLUS) || at(TokenKind::MINUS)) {
             BinOpKind op = at(TokenKind::PLUS) ? BinOpKind::Add : BinOpKind::Sub;
+            consume();
+            auto rhs = parseMulExpr();
+            lhs = makeBinOp(op, std::move(lhs), std::move(rhs));
+        }
+        return lhs;
+    }
+
+    // mulExpr := primaryExpr [('*' | '/' | '%') primaryExpr]*
+    std::unique_ptr<Expr> parseMulExpr() {
+        auto lhs = parsePrimary();
+        while (at(TokenKind::STAR) || at(TokenKind::SLASH) || at(TokenKind::PERCENT)) {
+            BinOpKind op;
+            if (at(TokenKind::STAR))    op = BinOpKind::Mul;
+            else if (at(TokenKind::SLASH)) op = BinOpKind::Div;
+            else                           op = BinOpKind::Mod;
             consume();
             auto rhs = parsePrimary();
             lhs = makeBinOp(op, std::move(lhs), std::move(rhs));
@@ -170,13 +276,57 @@ private:
         return lhs;
     }
 
-    // primaryExpr := INT_LIT
+    // primaryExpr := INT_LIT | FLOAT_LIT | STR_LIT
     //             | IDENT ['.' IDENT]
+    //             | aggregate_func '(' [* | expr] ')'
+    //             | '-' primaryExpr
     //             | '(' orExpr ')'
     std::unique_ptr<Expr> parsePrimary() {
         if (at(TokenKind::INT_LIT)) {
             Token t = consume();
             return makeIntLit(t.intVal);
+        }
+
+        if (at(TokenKind::FLOAT_LIT)) {
+            Token t = consume();
+            return makeFloatLit(t.floatVal);
+        }
+
+        if (at(TokenKind::STR_LIT)) {
+            Token t = consume();
+            return makeStrLit(t.strVal);
+        }
+
+        // Unary minus
+        if (at(TokenKind::MINUS)) {
+            consume();
+            auto arg = parsePrimary();
+            return makeUnaryOp(UnaryOpKind::Neg, std::move(arg));
+        }
+
+        // Aggregate functions
+        if (at(TokenKind::KW_SUM) || at(TokenKind::KW_COUNT) ||
+            at(TokenKind::KW_AVG) || at(TokenKind::KW_MIN)   ||
+            at(TokenKind::KW_MAX)) {
+            AggFuncKind kind;
+            switch (peek().kind) {
+            case TokenKind::KW_SUM:   kind = AggFuncKind::Sum;   break;
+            case TokenKind::KW_COUNT: kind = AggFuncKind::Count; break;
+            case TokenKind::KW_AVG:   kind = AggFuncKind::Avg;   break;
+            case TokenKind::KW_MIN:   kind = AggFuncKind::Min;   break;
+            case TokenKind::KW_MAX:   kind = AggFuncKind::Max;   break;
+            default:                  kind = AggFuncKind::Count; break;
+            }
+            consume();
+            expect(TokenKind::LPAREN, "Expected '(' after aggregate function");
+            if (kind == AggFuncKind::Count && at(TokenKind::STAR)) {
+                consume();
+                expect(TokenKind::RPAREN, "Expected ')' after COUNT(*)");
+                return makeAggFunc(AggFuncKind::CountStar, nullptr);
+            }
+            auto arg = parseOrExpr();
+            expect(TokenKind::RPAREN, "Expected ')' after aggregate arg");
+            return makeAggFunc(kind, std::move(arg));
         }
 
         if (at(TokenKind::IDENT)) {

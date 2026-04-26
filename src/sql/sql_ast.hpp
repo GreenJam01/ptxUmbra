@@ -13,7 +13,13 @@
 enum class ExprKind {
     ColumnRef,    // table.col or just col
     IntLiteral,   // 42
+    FloatLiteral, // 3.14
+    StrLiteral,   // 'hello'
     BinOp,        // lhs op rhs
+    UnaryOp,      // NOT expr / -expr
+    AggFunc,      // SUM/COUNT/AVG/MIN/MAX
+    Between,      // x BETWEEN lo AND hi
+    InList,       // x IN (v1, v2, ...)
 };
 
 enum class BinOpKind {
@@ -25,9 +31,16 @@ enum class BinOpKind {
     Ge,   // >=
     Add,  // +
     Sub,  // -
+    Mul,  // *
+    Div,  // /
+    Mod,  // %
     And,  // AND
     Or,   // OR
 };
+
+enum class UnaryOpKind { Not, Neg };
+
+enum class AggFuncKind { Sum, Count, CountStar, Min, Max, Avg };
 
 struct Expr;
 
@@ -42,12 +55,47 @@ struct BinOpExpr {
     std::unique_ptr<Expr> right;
 };
 
+struct UnaryOpExpr {
+    UnaryOpKind op;
+    std::unique_ptr<Expr> arg;
+};
+
+struct AggFuncExpr {
+    AggFuncKind kind;
+    std::unique_ptr<Expr> arg; // nullptr for CountStar
+};
+
+struct BetweenExpr {
+    std::unique_ptr<Expr> value;
+    std::unique_ptr<Expr> lo;
+    std::unique_ptr<Expr> hi;
+    bool negated = false;
+};
+
+struct InListExpr {
+    std::unique_ptr<Expr> value;
+    std::vector<std::unique_ptr<Expr>> list;
+    bool negated = false;
+};
+
 struct Expr {
     ExprKind kind;
     // Only one of the following is active (based on kind):
-    ColumnRef   colRef;    // ExprKind::ColumnRef
-    int64_t     intVal{0}; // ExprKind::IntLiteral
-    std::unique_ptr<BinOpExpr> binOp; // ExprKind::BinOp
+    ColumnRef   colRef;             // ColumnRef
+    int64_t     intVal{0};          // IntLiteral
+    double      floatVal{0.0};      // FloatLiteral
+    std::string strVal;             // StrLiteral
+    std::unique_ptr<BinOpExpr>   binOp;
+    std::unique_ptr<UnaryOpExpr> unaryOp;
+    std::unique_ptr<AggFuncExpr> aggFunc;
+    std::unique_ptr<BetweenExpr> between;
+    std::unique_ptr<InListExpr>  inList;
+};
+
+// ─── Order by item ────────────────────────────────────────────────────────────
+struct OrderByItem {
+    std::unique_ptr<Expr> expr;
+    bool desc = false;
 };
 
 // ─── Select Item ──────────────────────────────────────────────────────────────
@@ -66,10 +114,14 @@ struct TableRef {
 
 // ─── Top-level SELECT statement ───────────────────────────────────────────────
 struct SelectStmt {
-    std::vector<SelectItem> selectList;
-    std::vector<TableRef>   fromList;
-    std::unique_ptr<Expr>   whereExpr;  // may be null (no WHERE)
-    int64_t                 limit = -1; // -1 = no limit
+    bool                              distinct = false;
+    std::vector<SelectItem>           selectList;
+    std::vector<TableRef>             fromList;
+    std::unique_ptr<Expr>             whereExpr;  // may be null (no WHERE)
+    std::vector<std::unique_ptr<Expr>> groupByList;
+    std::unique_ptr<Expr>             havingExpr;
+    std::vector<OrderByItem>          orderByList;
+    int64_t                           limit = -1; // -1 = no limit
 };
 
 // ─── Helpers for building Expr nodes ─────────────────────────────────────────
@@ -90,6 +142,20 @@ inline std::unique_ptr<Expr> makeIntLit(int64_t val) {
     return e;
 }
 
+inline std::unique_ptr<Expr> makeFloatLit(double val) {
+    auto e = std::make_unique<Expr>();
+    e->kind     = ExprKind::FloatLiteral;
+    e->floatVal = val;
+    return e;
+}
+
+inline std::unique_ptr<Expr> makeStrLit(const std::string& s) {
+    auto e = std::make_unique<Expr>();
+    e->kind   = ExprKind::StrLiteral;
+    e->strVal = s;
+    return e;
+}
+
 inline std::unique_ptr<Expr> makeBinOp(BinOpKind op,
                                         std::unique_ptr<Expr> lhs,
                                         std::unique_ptr<Expr> rhs) {
@@ -99,5 +165,24 @@ inline std::unique_ptr<Expr> makeBinOp(BinOpKind op,
     e->binOp->op    = op;
     e->binOp->left  = std::move(lhs);
     e->binOp->right = std::move(rhs);
+    return e;
+}
+
+inline std::unique_ptr<Expr> makeUnaryOp(UnaryOpKind op, std::unique_ptr<Expr> arg) {
+    auto e = std::make_unique<Expr>();
+    e->kind    = ExprKind::UnaryOp;
+    e->unaryOp = std::make_unique<UnaryOpExpr>();
+    e->unaryOp->op  = op;
+    e->unaryOp->arg = std::move(arg);
+    return e;
+}
+
+inline std::unique_ptr<Expr> makeAggFunc(AggFuncKind kind,
+                                          std::unique_ptr<Expr> arg = nullptr) {
+    auto e = std::make_unique<Expr>();
+    e->kind    = ExprKind::AggFunc;
+    e->aggFunc = std::make_unique<AggFuncExpr>();
+    e->aggFunc->kind = kind;
+    e->aggFunc->arg  = std::move(arg);
     return e;
 }

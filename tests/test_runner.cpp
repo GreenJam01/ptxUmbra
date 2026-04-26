@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -190,11 +191,147 @@ static void runIrTests(std::vector<TestFailure>& failures) {
     }
 }
 
+static void runAggTests(std::vector<TestFailure>& failures) {
+    // Table: items(id, cat, price) — 6 rows in 2 categories
+    //   cat=1: prices 10, 20, 30  → sum=60,  count=3
+    //   cat=2: prices 40, 50, 60  → sum=150, count=3
+    InMemoryTable items;
+    items.name = "items";
+    items.columnNames = {"id", "cat", "price"};
+    items.columnTypes.assign(3, SQLType::Integer);
+    items.columns = {
+        {1, 2, 3, 4, 5, 6},       // id
+        {1, 1, 1, 2, 2, 2},       // cat
+        {10, 20, 30, 40, 50, 60}, // price
+    };
+    items.numRows = 6;
+    std::vector<const InMemoryTable*> tables = {&items};
+
+    // BETWEEN filter: price BETWEEN 20 AND 50 → 4 rows
+    {
+        QueryResult r = runQuery(
+            "SELECT t.price FROM items t WHERE t.price BETWEEN 20 AND 50",
+            tables);
+        expectRowCount("between-basic", r, 4, failures);
+    }
+
+    // IN filter: cat IN (1) → 3 rows
+    {
+        QueryResult r = runQuery(
+            "SELECT t.id FROM items t WHERE t.cat IN (1)",
+            tables);
+        expectRowCount("in-list-single", r, 3, failures);
+    }
+
+    // NOT IN: cat NOT IN (2) → 3 rows
+    {
+        QueryResult r = runQuery(
+            "SELECT t.id FROM items t WHERE t.cat NOT IN (2)",
+            tables);
+        expectRowCount("not-in-list", r, 3, failures);
+    }
+
+    // Global COUNT(*) = 6
+    {
+        QueryResult r = runQuery(
+            "SELECT COUNT(*) FROM items t",
+            tables);
+        expectRowCount("global-count-star", r, 1, failures);
+        if (!r.rows.empty() && r.rows[0][0] != 6)
+            failures.push_back({"global-count-star",
+                "expected 6, got " + std::to_string(r.rows[0][0])});
+    }
+
+    // Global SUM(price) = 210
+    {
+        QueryResult r = runQuery(
+            "SELECT SUM(t.price) FROM items t",
+            tables);
+        expectRowCount("global-sum", r, 1, failures);
+        if (!r.rows.empty() && r.rows[0][0] != 210)
+            failures.push_back({"global-sum",
+                "expected 210, got " + std::to_string(r.rows[0][0])});
+    }
+
+    // Global MIN(price) = 10, MAX(price) = 60
+    {
+        QueryResult r = runQuery(
+            "SELECT MIN(t.price), MAX(t.price) FROM items t",
+            tables);
+        expectRowCount("global-min-max", r, 1, failures);
+        if (!r.rows.empty()) {
+            if (r.rows[0][0] != 10)
+                failures.push_back({"global-min-max",
+                    "MIN expected 10, got " + std::to_string(r.rows[0][0])});
+            if (r.rows[0].size() < 2 || r.rows[0][1] != 60)
+                failures.push_back({"global-min-max",
+                    "MAX expected 60, got " + std::to_string(r.rows[0].size() > 1 ? r.rows[0][1] : -1)});
+        }
+    }
+
+    // GROUP BY cat + SUM(price): cat1→60, cat2→150
+    {
+        QueryResult r = runQuery(
+            "SELECT t.cat, SUM(t.price) FROM items t GROUP BY t.cat",
+            tables);
+        expectRowCount("group-by-sum", r, 2, failures);
+        std::map<int64_t, int64_t> catSum;
+        for (auto& row : r.rows)
+            if (row.size() >= 2) catSum[row[0]] = row[1];
+        if (catSum[1] != 60)
+            failures.push_back({"group-by-sum", "cat=1 sum expected 60, got " + std::to_string(catSum[1])});
+        if (catSum[2] != 150)
+            failures.push_back({"group-by-sum", "cat=2 sum expected 150, got " + std::to_string(catSum[2])});
+    }
+
+    // GROUP BY cat + COUNT(*): each cat → 3
+    {
+        QueryResult r = runQuery(
+            "SELECT t.cat, COUNT(*) FROM items t GROUP BY t.cat",
+            tables);
+        expectRowCount("group-by-count-star", r, 2, failures);
+        for (auto& row : r.rows)
+            if (row.size() >= 2 && row[1] != 3)
+                failures.push_back({"group-by-count-star",
+                    "cat=" + std::to_string(row[0]) + " count expected 3, got " + std::to_string(row[1])});
+    }
+
+    // HAVING SUM(price) > 100: only cat=2 (sum=150)
+    {
+        QueryResult r = runQuery(
+            "SELECT t.cat, SUM(t.price) FROM items t GROUP BY t.cat HAVING SUM(t.price) > 100",
+            tables);
+        expectRowCount("having-sum", r, 1, failures);
+        if (!r.rows.empty() && r.rows[0][0] != 2)
+            failures.push_back({"having-sum", "expected cat=2, got " + std::to_string(r.rows[0][0])});
+    }
+
+    // ORDER BY price DESC: first row should be id=6, price=60
+    {
+        QueryResult r = runQuery(
+            "SELECT t.id, t.price FROM items t ORDER BY t.price DESC",
+            tables);
+        expectRowCount("order-by-desc", r, 6, failures);
+        if (!r.rows.empty() && r.rows[0][1] != 60)
+            failures.push_back({"order-by-desc",
+                "expected first price=60, got " + std::to_string(r.rows[0][1])});
+    }
+
+    // DISTINCT cat: 2 unique categories
+    {
+        QueryResult r = runQuery(
+            "SELECT DISTINCT t.cat FROM items t",
+            tables);
+        expectRowCount("distinct-cat", r, 2, failures);
+    }
+}
+
 int main() {
     std::vector<TestFailure> failures;
 
     runSqlBehaviorTests(failures);
     runIrTests(failures);
+    runAggTests(failures);
 
     if (failures.empty()) {
         std::cout << "[PASS] All tests passed\n";

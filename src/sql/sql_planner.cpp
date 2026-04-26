@@ -3,9 +3,105 @@
 #include "sql_planner.hpp"
 #include <stdexcept>
 #include <algorithm>
+#include <map>
+#include <cstring>
 
-// ─── Helpers ──────────────────────────────────────────────────────────────────
+// ─── FNV-1a (must match csv_loader.hpp) ─────────────────────────────────────
+static uint64_t plannerFnv1a(const std::string& s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) { h ^= c; h *= 1099511628211ULL; }
+    return h;
+}
 
+// Structural key for an AggFuncExpr (used to deduplicate across SELECT+HAVING)
+static std::string aggFuncKey(const AggFuncExpr* af) {
+    std::string k;
+    switch (af->kind) {
+    case AggFuncKind::Sum:       k = "sum:"; break;
+    case AggFuncKind::Count:     k = "count:"; break;
+    case AggFuncKind::CountStar: return "countstar";
+    case AggFuncKind::Min:       k = "min:"; break;
+    case AggFuncKind::Max:       k = "max:"; break;
+    case AggFuncKind::Avg:       k = "avg:"; break;
+    }
+    if (af->arg) {
+        const Expr* a = af->arg.get();
+        if (a->kind == ExprKind::ColumnRef)
+            k += a->colRef.tableAlias + "." + a->colRef.colName;
+        else
+            k += "?";
+    }
+    return k;
+}
+
+// ─── collectAggFuncs ──────────────────────────────────────────────────────────
+// Collect all AggFuncExpr nodes reachable from e.
+void QueryPlanner::collectAggFuncs(const Expr* e,
+                                    std::vector<const AggFuncExpr*>& out) {
+    if (!e) return;
+    switch (e->kind) {
+    case ExprKind::AggFunc:
+        out.push_back(e->aggFunc.get());
+        return;
+    case ExprKind::BinOp:
+        collectAggFuncs(e->binOp->left.get(),  out);
+        collectAggFuncs(e->binOp->right.get(), out);
+        return;
+    case ExprKind::UnaryOp:
+        collectAggFuncs(e->unaryOp->arg.get(), out);
+        return;
+    case ExprKind::Between:
+        collectAggFuncs(e->between->value.get(), out);
+        collectAggFuncs(e->between->lo.get(),    out);
+        collectAggFuncs(e->between->hi.get(),    out);
+        return;
+    case ExprKind::InList:
+        collectAggFuncs(e->inList->value.get(), out);
+        for (auto& v : e->inList->list)
+            collectAggFuncs(v.get(), out);
+        return;
+    default:
+        return;
+    }
+}
+
+// ─── collectAliases ───────────────────────────────────────────────────────────
+// Collect all alias names referenced in an expression.
+void QueryPlanner::collectAliases(const Expr* e, std::vector<std::string>& out) {
+    if (!e) return;
+    switch (e->kind) {
+    case ExprKind::ColumnRef:
+        if (!e->colRef.tableAlias.empty()) {
+            // Only add if not already present
+            for (auto& a : out) if (a == e->colRef.tableAlias) return;
+            out.push_back(e->colRef.tableAlias);
+        }
+        break;
+    case ExprKind::BinOp:
+        collectAliases(e->binOp->left.get(),  out);
+        collectAliases(e->binOp->right.get(), out);
+        break;
+    case ExprKind::UnaryOp:
+        collectAliases(e->unaryOp->arg.get(), out);
+        break;
+    case ExprKind::AggFunc:
+        if (e->aggFunc->arg) collectAliases(e->aggFunc->arg.get(), out);
+        break;
+    case ExprKind::Between:
+        collectAliases(e->between->value.get(), out);
+        collectAliases(e->between->lo.get(),    out);
+        collectAliases(e->between->hi.get(),    out);
+        break;
+    case ExprKind::InList:
+        collectAliases(e->inList->value.get(), out);
+        for (auto& v : e->inList->list) collectAliases(v.get(), out);
+        break;
+    default:
+        break;
+    }
+}
+
+// ─── flattenAnd ───────────────────────────────────────────────────────────────
 // Collect top-level AND conjuncts.
 void QueryPlanner::flattenAnd(const Expr* e, std::vector<const Expr*>& out) {
     if (e->kind == ExprKind::BinOp && e->binOp->op == BinOpKind::And) {
@@ -16,21 +112,6 @@ void QueryPlanner::flattenAnd(const Expr* e, std::vector<const Expr*>& out) {
     }
 }
 
-// Collect all alias names referenced in an expression.
-void QueryPlanner::collectAliases(const Expr* e, std::vector<std::string>& out) {
-    if (e->kind == ExprKind::ColumnRef) {
-        if (!e->colRef.tableAlias.empty()) {
-            // Only add if not already present
-            for (auto& a : out) if (a == e->colRef.tableAlias) return;
-            out.push_back(e->colRef.tableAlias);
-        }
-    } else if (e->kind == ExprKind::BinOp) {
-        collectAliases(e->binOp->left.get(),  out);
-        collectAliases(e->binOp->right.get(), out);
-    }
-    // IntLiteral: no aliases
-}
-
 std::vector<std::string> QueryPlanner::conjunctAliases(const Expr* e) {
     std::vector<std::string> aliases;
     collectAliases(e, aliases);
@@ -38,7 +119,6 @@ std::vector<std::string> QueryPlanner::conjunctAliases(const Expr* e) {
 }
 
 // ─── Column resolution ────────────────────────────────────────────────────────
-
 std::string QueryPlanner::resolveAlias(const ColumnRef& ref) const {
     if (!ref.tableAlias.empty()) {
         if (scans.count(ref.tableAlias) == 0)
@@ -51,14 +131,12 @@ std::string QueryPlanner::resolveAlias(const ColumnRef& ref) const {
         try {
             scan->getIU(ref.colName);
             if (!found.empty())
-                throw std::runtime_error(
-                    "Ambiguous column reference: " + ref.colName);
+                throw std::runtime_error("Ambiguous column: " + ref.colName);
             found = alias;
         } catch (const std::runtime_error& e) {
             // Not in this scan — continue
             std::string msg = e.what();
-            if (msg.find("Column not found") == std::string::npos)
-                throw;
+            if (msg.find("Column not found") == std::string::npos) throw;
         }
     }
     if (found.empty())
@@ -68,9 +146,8 @@ std::string QueryPlanner::resolveAlias(const ColumnRef& ref) const {
 
 IU* QueryPlanner::resolveColumn(const ColumnRef& ref) const {
     std::string alias = ref.tableAlias;
-    if (alias.empty()) {
+    if (alias.empty())
         alias = const_cast<QueryPlanner*>(this)->resolveAlias(ref);
-    }
     auto it = scans.find(alias);
     if (it == scans.end())
         throw std::runtime_error("Unknown table alias: " + alias);
@@ -79,14 +156,88 @@ IU* QueryPlanner::resolveColumn(const ColumnRef& ref) const {
 
 // ─── evalExpr ─────────────────────────────────────────────────────────────────
 // Emit IR for an expression given the current ConsumerScope.
-
 SQLValue QueryPlanner::evalExpr(const Expr* e, ConsumerScope& scope) {
     switch (e->kind) {
-    case ExprKind::ColumnRef:
-        return scope.get(resolveColumn(e->colRef));
+
+    case ExprKind::ColumnRef: {
+        IU* iu = resolveColumn(e->colRef);
+        // Direct lookup first (scan phase)
+        if (scope.contains(iu)) return scope.get(iu);
+        // Try group-key remap (post-aggregation phase)
+        auto it = groupKeyRemap.find(iu);
+        if (it != groupKeyRemap.end() && scope.contains(it->second))
+            return scope.get(it->second);
+        return scope.get(iu);  // will throw with descriptive message
+    }
 
     case ExprKind::IntLiteral:
         return makeIntSQLValue(ctx.codegen, e->intVal);
+
+    case ExprKind::FloatLiteral: {
+        int64_t bits;
+        double d = e->floatVal;
+        std::memcpy(&bits, &d, sizeof(bits));
+        IRValueRef r = ctx.codegen.emitConstInt(bits, IRType::Int64);
+        return {r, NullRef, SQLType::Double, &ctx.codegen};
+    }
+
+    case ExprKind::StrLiteral: {
+        int64_t h = static_cast<int64_t>(plannerFnv1a(e->strVal));
+        IRValueRef r = ctx.codegen.emitConstInt(h, IRType::UInt64);
+        return {r, NullRef, SQLType::Varchar, &ctx.codegen};
+    }
+
+    case ExprKind::UnaryOp: {
+        SQLValue v = evalExpr(e->unaryOp->arg.get(), scope);
+        switch (e->unaryOp->op) {
+        case UnaryOpKind::Not: {
+            IRValueRef r = ctx.codegen.emitUnary(Opcode::LNot, IRType::Bool, v.valueRef);
+            return {r, NullRef, SQLType::Bool, &ctx.codegen};
+        }
+        case UnaryOpKind::Neg:
+            return v.neg();
+        }
+        break;
+    }
+
+    case ExprKind::AggFunc: {
+        auto it = aggOutputMap.find(e->aggFunc.get());
+        if (it == aggOutputMap.end())
+            throw std::runtime_error("AggFunc not resolved — missing GROUP BY?");
+        return scope.get(it->second);
+    }
+
+    case ExprKind::Between: {
+        const BetweenExpr* bw = e->between.get();
+        SQLValue val = evalExpr(bw->value.get(), scope);
+        SQLValue lo  = evalExpr(bw->lo.get(),    scope);
+        SQLValue hi  = evalExpr(bw->hi.get(),    scope);
+        Bool geq = val.ge(lo).asBool();
+        Bool leq = val.le(hi).asBool();
+        Bool b = geq && leq;
+        IRValueRef r = b.ref;
+        if (bw->negated)
+            r = ctx.codegen.emitUnary(Opcode::LNot, IRType::Bool, r);
+        return {r, NullRef, SQLType::Bool, &ctx.codegen};
+    }
+
+    case ExprKind::InList: {
+        const InListExpr* il = e->inList.get();
+        SQLValue val = evalExpr(il->value.get(), scope);
+        if (il->list.empty()) {
+            IRValueRef r = ctx.codegen.emitConstBool(il->negated);
+            return {r, NullRef, SQLType::Bool, &ctx.codegen};
+        }
+        SQLValue first = val.eq(evalExpr(il->list[0].get(), scope));
+        IRValueRef acc = first.valueRef;
+        for (size_t i = 1; i < il->list.size(); ++i) {
+            SQLValue cmp = val.eq(evalExpr(il->list[i].get(), scope));
+            acc = ctx.codegen.emitBinary(Opcode::LOr, IRType::Bool, acc, cmp.valueRef);
+        }
+        if (il->negated)
+            acc = ctx.codegen.emitUnary(Opcode::LNot, IRType::Bool, acc);
+        return {acc, NullRef, SQLType::Bool, &ctx.codegen};
+    }
 
     case ExprKind::BinOp: {
         const BinOpExpr* bop = e->binOp.get();
@@ -101,6 +252,9 @@ SQLValue QueryPlanner::evalExpr(const Expr* e, ConsumerScope& scope) {
         case BinOpKind::Ge:  return l.ge(r);
         case BinOpKind::Add: return l.add(r);
         case BinOpKind::Sub: return l.sub(r);
+        case BinOpKind::Mul: return l.mul(r);
+        case BinOpKind::Div: return l.div(r);
+        case BinOpKind::Mod: return l.mod(r);
         case BinOpKind::And: {
             Bool b = l.asBool() && r.asBool();
             return {b.ref, NullRef, SQLType::Bool, &ctx.codegen};
@@ -119,6 +273,7 @@ SQLValue QueryPlanner::evalExpr(const Expr* e, ConsumerScope& scope) {
 // ─── plan() ──────────────────────────────────────────────────────────────────
 
 PlanResult QueryPlanner::plan(const SelectStmt& stmt) {
+
     // ── Phase 1: Create ScanTranslators ──────────────────────────────────────
     std::vector<std::string> aliases;  // in FROM order
     for (const TableRef& ref : stmt.fromList) {
@@ -133,18 +288,14 @@ PlanResult QueryPlanner::plan(const SelectStmt& stmt) {
     // conjuncts referencing 1 alias → per-alias filter list
     // conjuncts referencing 2 aliases with root Eq(col, col) → join keys
     // anything else → post-join filter
-
     struct JoinKey {
-        std::string buildAlias;
-        std::string probeAlias;
-        IU*         buildIU;
-        IU*         probeIU;
+        std::string buildAlias, probeAlias;
+        IU* buildIU; IU* probeIU;
     };
-
     // per-alias filter conjuncts
     std::unordered_map<std::string, std::vector<const Expr*>> filterConjuncts;
-    std::vector<JoinKey>      joinKeys;
-    std::vector<const Expr*>  postJoinFilters;
+    std::vector<JoinKey>     joinKeys;
+    std::vector<const Expr*> postJoinFilters;
 
     if (stmt.whereExpr) {
         std::vector<const Expr*> conjuncts;
@@ -163,33 +314,24 @@ PlanResult QueryPlanner::plan(const SelectStmt& stmt) {
                 // Join key: Eq(col1, col2) referencing 2 different tables
                 const ColumnRef& lcr = c->binOp->left->colRef;
                 const ColumnRef& rcr = c->binOp->right->colRef;
-
                 std::string la = lcr.tableAlias;
                 std::string ra = rcr.tableAlias;
-                if (la.empty()) la = const_cast<QueryPlanner*>(this)->resolveAlias(lcr);
-                if (ra.empty()) ra = const_cast<QueryPlanner*>(this)->resolveAlias(rcr);
+                if (la.empty()) la = resolveAlias(lcr);
+                if (ra.empty()) ra = resolveAlias(rcr);
 
-                // Determine which side is build vs probe based on FROM order
                 auto lpos = std::find(aliases.begin(), aliases.end(), la) - aliases.begin();
                 auto rpos = std::find(aliases.begin(), aliases.end(), ra) - aliases.begin();
 
+                // Determine which side is build vs probe based on FROM order
                 JoinKey jk;
                 if (lpos <= rpos) {
-                    jk.buildAlias = la;
-                    jk.probeAlias = ra;
-                    jk.buildIU    = scans[la]->getIU(lcr.colName);
-                    jk.probeIU    = scans[ra]->getIU(rcr.colName);
+                    jk = {la, ra, scans[la]->getIU(lcr.colName), scans[ra]->getIU(rcr.colName)};
                 } else {
-                    jk.buildAlias = ra;
-                    jk.probeAlias = la;
-                    jk.buildIU    = scans[ra]->getIU(rcr.colName);
-                    jk.probeIU    = scans[la]->getIU(lcr.colName);
+                    jk = {ra, la, scans[ra]->getIU(rcr.colName), scans[la]->getIU(lcr.colName)};
                 }
                 joinKeys.push_back(jk);
-            } else if (aliasSet.size() == 0) {
-                // Constant predicate — treat as post-join filter
-                postJoinFilters.push_back(c);
             } else {
+                // Constant predicate or multi-table non-key filter — treat as post-join filter
                 postJoinFilters.push_back(c);
             }
         }
@@ -202,24 +344,22 @@ PlanResult QueryPlanner::plan(const SelectStmt& stmt) {
     //     new scan as build
     //   - After all joins: wrap in post-join SelectTranslator if needed
 
-    // Wrap each scan with its filter (if any)
-    // We store the operator plan per alias
+    // Wrap each scan with its filter (if any).
+    // We store the operator plan per alias.
     std::unordered_map<std::string, OperatorTranslator*> plans;
     for (const std::string& alias : aliases) {
         OperatorTranslator* current = scans[alias];
-
         if (!filterConjuncts[alias].empty()) {
             // Combine all filter conjuncts into one predicate lambda.
             // Capture the conjuncts by copy (they live in the AST).
-            auto conjunctsCopy = filterConjuncts[alias];
+            auto cj = filterConjuncts[alias];
             current = new SelectTranslator(ctx, current,
-                [this, conjunctsCopy](ConsumerScope& scope) -> SQLValue {
+                [this, cj](ConsumerScope& scope) -> SQLValue {
                     // Emit each conjunct and AND them together
-                    SQLValue result = evalExpr(conjunctsCopy[0], scope);
-                    for (size_t i = 1; i < conjunctsCopy.size(); ++i) {
-                        SQLValue next = evalExpr(conjunctsCopy[i], scope);
+                    SQLValue result = evalExpr(cj[0], scope);
+                    for (size_t i = 1; i < cj.size(); ++i) {
                         // result AND next: emit LAnd, wrap as Bool SQLValue
-                        Bool b = result.asBool() && next.asBool();
+                        Bool b = result.asBool() && evalExpr(cj[i], scope).asBool();
                         result = {b.ref, NullRef, SQLType::Bool, &ctx.codegen};
                     }
                     return result;
@@ -228,9 +368,9 @@ PlanResult QueryPlanner::plan(const SelectStmt& stmt) {
         plans[alias] = current;
     }
 
-    // Build join tree
     OperatorTranslator* planRoot = plans[aliases[0]];
 
+    // Build join tree
     if (aliases.size() == 1) {
         // Single table query — planRoot is already set
     } else {
@@ -239,97 +379,263 @@ PlanResult QueryPlanner::plan(const SelectStmt& stmt) {
         // is build side.  (We match the paper: first FROM table = build side.)
         for (size_t i = 1; i < aliases.size(); ++i) {
             const std::string& newAlias = aliases[i];
-
             // Gather join keys where one side is newAlias
             IUSet buildKeys, probeKeys;
-            for (const JoinKey& jk : joinKeys) {
-                if (jk.buildAlias == aliases[0] && jk.probeAlias == newAlias) {
-                    buildKeys.push_back(jk.buildIU);
-                    probeKeys.push_back(jk.probeIU);
-                } else if (jk.probeAlias == aliases[0] && jk.buildAlias == newAlias) {
-                    // Reversed
-                    buildKeys.push_back(jk.probeIU);
-                    probeKeys.push_back(jk.buildIU);
-                }
-            }
-
-            // Build the join (build=first-alias scan side, probe=current plan)
-            // Per paper: build side = inner (smaller) table; probe = outer (larger)
-            // Here: first alias = build, subsequent alias = probe
-            OperatorTranslator* buildPlan = plans[aliases[0]];
-            OperatorTranslator* probePlan = plans[newAlias];
-
-            // If we already have a join tree, it becomes the probe side
-            if (i == 1) {
-                // First join: build=aliases[0] plan, probe=aliases[1] plan
-                planRoot = new HashJoinTranslator(ctx,
-                    buildPlan, probePlan, buildKeys, probeKeys);
-            } else {
-                // Further joins: build=new alias scan, probe=current join tree
-                // Swap: build=newAlias, probe=planRoot
-                // We need to find keys for this new alias
-                IUSet bk2, pk2;
-                for (const JoinKey& jk : joinKeys) {
-                    if (jk.buildAlias == newAlias) {
-                        bk2.push_back(jk.buildIU);
-                        pk2.push_back(jk.probeIU);
-                    } else if (jk.probeAlias == newAlias) {
-                        bk2.push_back(jk.probeIU);
-                        pk2.push_back(jk.buildIU);
-                    }
-                }
-                planRoot = new HashJoinTranslator(ctx,
-                    plans[newAlias], planRoot, bk2, pk2);
+        for (const JoinKey& jk : joinKeys) {
+            if (jk.buildAlias == aliases[0] && jk.probeAlias == newAlias) {
+                buildKeys.push_back(jk.buildIU);
+                probeKeys.push_back(jk.probeIU);
+            } else if (jk.probeAlias == aliases[0] && jk.buildAlias == newAlias) {
+                // Reversed
+                buildKeys.push_back(jk.probeIU);
+                probeKeys.push_back(jk.buildIU);
             }
         }
-    }
+
+        // Build the join (build=first-alias scan side, probe=current plan).
+        // Per paper: build side = inner (smaller) table; probe = outer (larger).
+        // Here: first alias = build, subsequent alias = probe.
+        if (i == 1) {
+            // First join: build=aliases[0] plan, probe=aliases[1] plan
+            planRoot = new HashJoinTranslator(ctx,
+                plans[aliases[0]], plans[newAlias], buildKeys, probeKeys);
+        } else {
+            // Further joins: build=new alias scan, probe=current join tree.
+            // Swap: build=newAlias, probe=planRoot.
+            // We need to find keys for this new alias.
+            IUSet bk2, pk2;
+            for (const JoinKey& jk : joinKeys) {
+                if (jk.buildAlias == newAlias) {
+                    bk2.push_back(jk.buildIU); pk2.push_back(jk.probeIU);
+                } else if (jk.probeAlias == newAlias) {
+                    bk2.push_back(jk.probeIU); pk2.push_back(jk.buildIU);
+                }
+            }
+            planRoot = new HashJoinTranslator(ctx,
+                plans[newAlias], planRoot, bk2, pk2);
+        }
+        }  // end for each alias
+    }  // end else (multi-table join tree)
 
     // Wrap with post-join filters if any
     if (!postJoinFilters.empty()) {
-        auto pfCopy = postJoinFilters;
+        auto pf = postJoinFilters;
         planRoot = new SelectTranslator(ctx, planRoot,
-            [this, pfCopy](ConsumerScope& scope) -> SQLValue {
-                SQLValue result = evalExpr(pfCopy[0], scope);
-                for (size_t i = 1; i < pfCopy.size(); ++i) {
-                    SQLValue next = evalExpr(pfCopy[i], scope);
-                    Bool b = result.asBool() && next.asBool();
+            [this, pf](ConsumerScope& scope) -> SQLValue {
+                SQLValue result = evalExpr(pf[0], scope);
+                for (size_t i = 1; i < pf.size(); ++i) {
+                    Bool b = result.asBool() && evalExpr(pf[i], scope).asBool();
                     result = {b.ref, NullRef, SQLType::Bool, &ctx.codegen};
                 }
                 return result;
             });
     }
 
+    // ── Phase 3.5: GROUP BY / Aggregate planning ──────────────────────────────
+    std::vector<const AggFuncExpr*> allAggFuncs;
+    for (const SelectItem& item : stmt.selectList)
+        if (!item.isStar && item.expr)
+            collectAggFuncs(item.expr.get(), allAggFuncs);
+    if (stmt.havingExpr)
+        collectAggFuncs(stmt.havingExpr.get(), allAggFuncs);
+
+    bool hasAgg = !stmt.groupByList.empty() || !allAggFuncs.empty();
+    std::vector<IU*> groupKeyIUs;
+
+    if (hasAgg) {
+        // Infer expression result type
+        auto inferExprType = [&](const Expr* ex) -> SQLType {
+            if (ex->kind == ExprKind::ColumnRef) return resolveColumn(ex->colRef)->type;
+            if (ex->kind == ExprKind::FloatLiteral) return SQLType::Double;
+            if (ex->kind == ExprKind::StrLiteral)   return SQLType::Varchar;
+            return SQLType::Integer;
+        };
+
+        // Build GroupSpec list
+        std::vector<GroupSpec> groupSpecs;
+        for (size_t gi = 0; gi < stmt.groupByList.size(); ++gi) {
+            const Expr* gbExpr = stmt.groupByList[gi].get();
+            SQLType ktype = inferExprType(gbExpr);
+            IU* outIU = ctx.createIU("gk" + std::to_string(gi), ktype);
+            groupKeyIUs.push_back(outIU);
+
+            // Populate remap for ColumnRef group keys
+            if (gbExpr->kind == ExprKind::ColumnRef)
+                groupKeyRemap[resolveColumn(gbExpr->colRef)] = outIU;
+
+            GroupSpec gs;
+            gs.outputIU = outIU;
+            gs.keySlot  = (int)gi;
+            const Expr* gbCapture = gbExpr;
+            gs.keyEval  = [this, gbCapture](ConsumerScope& sc) {
+                return evalExpr(gbCapture, sc);
+            };
+            groupSpecs.push_back(std::move(gs));
+        }
+
+        // Build AggSpec list, deduplicating by structural key
+        std::map<std::string, IU*> aggKeyToIU;
+        std::vector<AggSpec> aggSpecs;
+
+        for (const AggFuncExpr* af : allAggFuncs) {
+            std::string key = aggFuncKey(af);
+            auto it = aggKeyToIU.find(key);
+            if (it != aggKeyToIU.end()) {
+                aggOutputMap[af] = it->second;
+                continue;
+            }
+
+            AggKind kind = AggKind::CountStar;
+            bool isFloat    = false;
+            SQLType outType = SQLType::BigInt;
+            switch (af->kind) {
+            case AggFuncKind::Sum:
+                kind = AggKind::Sum;
+                if (af->arg && inferExprType(af->arg.get()) == SQLType::Double) {
+                    isFloat = true; outType = SQLType::Double;
+                }
+                break;
+            case AggFuncKind::Count:
+                kind = AggKind::Count;
+                break;
+            case AggFuncKind::CountStar:
+                kind = AggKind::CountStar;
+                break;
+            case AggFuncKind::Min:
+                kind = AggKind::Min;
+                if (af->arg) {
+                    outType = inferExprType(af->arg.get());
+                    if (outType == SQLType::Double) isFloat = true;
+                }
+                break;
+            case AggFuncKind::Max:
+                kind = AggKind::Max;
+                if (af->arg) {
+                    outType = inferExprType(af->arg.get());
+                    if (outType == SQLType::Double) isFloat = true;
+                }
+                break;
+            case AggFuncKind::Avg:
+                kind = AggKind::Avg;
+                isFloat = true; outType = SQLType::Double;
+                break;
+            }
+
+            IU* outIU = ctx.createIU("agg" + std::to_string(aggSpecs.size()), outType);
+            aggOutputMap[af] = outIU;
+            aggKeyToIU[key]  = outIU;
+
+            AggSpec spec;
+            spec.kind     = kind;
+            spec.outputIU = outIU;
+            spec.isFloat  = isFloat;
+            spec.accSlot  = 0;  // set by AggregateTranslator constructor
+
+            if (af->arg && kind != AggKind::CountStar) {
+                const Expr* argCapture = af->arg.get();
+                spec.argEval = [this, argCapture](ConsumerScope& sc) {
+                    return evalExpr(argCapture, sc);
+                };
+            }
+            aggSpecs.push_back(std::move(spec));
+        }
+
+        planRoot = new AggregateTranslator(ctx, planRoot,
+                                           std::move(groupSpecs),
+                                           std::move(aggSpecs));
+
+        if (stmt.havingExpr) {
+            const Expr* havingCapture = stmt.havingExpr.get();
+            planRoot = new SelectTranslator(ctx, planRoot,
+                [this, havingCapture](ConsumerScope& sc) -> SQLValue {
+                    return evalExpr(havingCapture, sc);
+                });
+        }
+    }
+
     // ── Phase 4: Resolve SELECT list → output IUs ────────────────────────────
     PlanResult result;
     result.root = planRoot;
 
-    for (const SelectItem& item : stmt.selectList) {
-        if (item.isStar) {
-            // Expand * → all columns in FROM order
-            for (const std::string& alias : aliases) {
-                const InMemoryTable* tbl = aliasTables[alias];
-                for (const std::string& col : tbl->columnNames) {
-                    IU* iu = scans[alias]->getIU(col);
-                    result.outputIUs.push_back(iu);
-                    result.columnNames.push_back(col);
-                }
-            }
-        } else {
-            // Must be a ColumnRef in the SELECT list
-            if (item.expr->kind == ExprKind::ColumnRef) {
-                IU* iu = resolveColumn(item.expr->colRef);
+    if (hasAgg) {
+        // SELECT list must reference only GROUP BY keys or aggregate functions
+        for (const SelectItem& item : stmt.selectList) {
+            if (item.isStar)
+                throw std::runtime_error("SELECT * not supported with GROUP BY");
+            const Expr* e = item.expr.get();
+            if (e->kind == ExprKind::AggFunc) {
+                IU* iu = aggOutputMap.at(e->aggFunc.get());
                 result.outputIUs.push_back(iu);
-                std::string name = item.alias.empty()
-                    ? item.expr->colRef.colName
-                    : item.alias;
-                result.columnNames.push_back(name);
+                result.columnNames.push_back(
+                    item.alias.empty() ? aggFuncKey(e->aggFunc.get()) : item.alias);
+            } else if (e->kind == ExprKind::ColumnRef) {
+                IU* srcIU = resolveColumn(e->colRef);
+                bool found = false;
+                for (size_t gi = 0; gi < stmt.groupByList.size(); ++gi) {
+                    const Expr* gb = stmt.groupByList[gi].get();
+                    if (gb->kind == ExprKind::ColumnRef &&
+                        resolveColumn(gb->colRef) == srcIU) {
+                        result.outputIUs.push_back(groupKeyIUs[gi]);
+                        result.columnNames.push_back(
+                            item.alias.empty() ? e->colRef.colName : item.alias);
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found)
+                    throw std::runtime_error(
+                        "Column '" + e->colRef.colName + "' must appear in GROUP BY");
             } else {
-                // For non-column expressions in SELECT we'd need to evaluate
-                // them — not supported yet.
                 throw std::runtime_error(
-                    "Only column references supported in SELECT list");
+                    "Only column refs and aggregates supported in SELECT with GROUP BY");
             }
         }
+    } else {
+        for (const SelectItem& item : stmt.selectList) {
+            if (item.isStar) {
+                // Expand * → all columns in FROM order
+                for (const std::string& alias : aliases) {
+                    const InMemoryTable* tbl = aliasTables[alias];
+                    for (const std::string& col : tbl->columnNames) {
+                        IU* iu = scans[alias]->getIU(col);
+                        result.outputIUs.push_back(iu);
+                        result.columnNames.push_back(col);
+                    }
+                }
+            } else {
+                // Must be a ColumnRef in the SELECT list
+                if (item.expr->kind == ExprKind::ColumnRef) {
+                    IU* iu = resolveColumn(item.expr->colRef);
+                    result.outputIUs.push_back(iu);
+                    result.columnNames.push_back(
+                        item.alias.empty() ? item.expr->colRef.colName : item.alias);
+                } else {
+                    // For non-column expressions in SELECT we'd need to evaluate
+                    // them — not supported yet.
+                    throw std::runtime_error(
+                        "Only column references supported in SELECT list");
+                }
+            }
+        }
+    }
+
+    // ── ORDER BY: resolve to column indices ───────────────────────────────────
+    result.distinct = stmt.distinct;
+    for (const OrderByItem& obi : stmt.orderByList) {
+        const Expr* e = obi.expr.get();
+        int colIdx = -1;
+        if (e->kind == ExprKind::IntLiteral) {
+            colIdx = (int)e->intVal - 1;  // 1-based
+        } else if (e->kind == ExprKind::ColumnRef) {
+            for (size_t i = 0; i < result.columnNames.size(); ++i) {
+                if (result.columnNames[i] == e->colRef.colName) {
+                    colIdx = (int)i;
+                    break;
+                }
+            }
+        }
+        if (colIdx >= 0 && colIdx < (int)result.outputIUs.size())
+            result.orderByIndices.push_back({colIdx, obi.desc});
     }
 
     return result;

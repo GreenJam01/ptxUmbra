@@ -12,14 +12,29 @@
 
 // ─── Keyword table ────────────────────────────────────────────────────────────
 static TokenKind lookupKeyword(const std::string& upper) {
-    if (upper == "SELECT") return TokenKind::KW_SELECT;
-    if (upper == "FROM")   return TokenKind::KW_FROM;
-    if (upper == "WHERE")  return TokenKind::KW_WHERE;
-    if (upper == "AND")    return TokenKind::KW_AND;
-    if (upper == "OR")     return TokenKind::KW_OR;
-    if (upper == "NOT")    return TokenKind::KW_NOT;
-    if (upper == "AS")     return TokenKind::KW_AS;
-    if (upper == "LIMIT")  return TokenKind::KW_LIMIT;
+    if (upper == "SELECT")   return TokenKind::KW_SELECT;
+    if (upper == "FROM")     return TokenKind::KW_FROM;
+    if (upper == "WHERE")    return TokenKind::KW_WHERE;
+    if (upper == "AND")      return TokenKind::KW_AND;
+    if (upper == "OR")       return TokenKind::KW_OR;
+    if (upper == "NOT")      return TokenKind::KW_NOT;
+    if (upper == "AS")       return TokenKind::KW_AS;
+    if (upper == "LIMIT")    return TokenKind::KW_LIMIT;
+    if (upper == "BETWEEN")  return TokenKind::KW_BETWEEN;
+    if (upper == "IN")       return TokenKind::KW_IN;
+    if (upper == "LIKE")     return TokenKind::KW_LIKE;
+    if (upper == "GROUP")    return TokenKind::KW_GROUP;
+    if (upper == "ORDER")    return TokenKind::KW_ORDER;
+    if (upper == "BY")       return TokenKind::KW_BY;
+    if (upper == "HAVING")   return TokenKind::KW_HAVING;
+    if (upper == "ASC")      return TokenKind::KW_ASC;
+    if (upper == "DESC")     return TokenKind::KW_DESC;
+    if (upper == "DISTINCT") return TokenKind::KW_DISTINCT;
+    if (upper == "SUM")      return TokenKind::KW_SUM;
+    if (upper == "COUNT")    return TokenKind::KW_COUNT;
+    if (upper == "AVG")      return TokenKind::KW_AVG;
+    if (upper == "MIN")      return TokenKind::KW_MIN;
+    if (upper == "MAX")      return TokenKind::KW_MAX;
     return TokenKind::IDENT;
 }
 
@@ -38,13 +53,23 @@ std::vector<Token> tokenize(const std::string& sql) {
 
         char c = sql[i];
 
-        // Integer literal
+        // Integer or float literal
         if (std::isdigit((unsigned char)c)) {
             size_t start = i;
             while (i < n && std::isdigit((unsigned char)sql[i])) ++i;
-            std::string numStr = sql.substr(start, i - start);
-            int64_t val = std::stoll(numStr);
-            tokens.emplace_back(TokenKind::INT_LIT, numStr, val);
+            // Check for decimal point followed by digits (float literal)
+            if (i < n && sql[i] == '.' && i + 1 < n && std::isdigit((unsigned char)sql[i+1])) {
+                ++i; // consume '.'
+                while (i < n && std::isdigit((unsigned char)sql[i])) ++i;
+                std::string numStr = sql.substr(start, i - start);
+                double val = std::stod(numStr);
+                Token tok(TokenKind::FLOAT_LIT, numStr, 0, val);
+                tokens.push_back(tok);
+            } else {
+                std::string numStr = sql.substr(start, i - start);
+                int64_t val = std::stoll(numStr);
+                tokens.emplace_back(TokenKind::INT_LIT, numStr, val);
+            }
             continue;
         }
 
@@ -65,6 +90,20 @@ std::vector<Token> tokenize(const std::string& sql) {
             continue;
         }
 
+        // String literal (single-quoted)
+        if (c == '\'') {
+            ++i; // consume opening quote
+            std::string s;
+            while (i < n && sql[i] != '\'') {
+                s += sql[i++];
+            }
+            if (i < n) ++i; // consume closing quote
+            Token tok(TokenKind::STR_LIT, s, 0, 0.0);
+            tok.strVal = s;
+            tokens.push_back(tok);
+            continue;
+        }
+
         // Operators and punctuation
         switch (c) {
         case ',': tokens.emplace_back(TokenKind::COMMA,  ",");  ++i; break;
@@ -72,8 +111,10 @@ std::vector<Token> tokenize(const std::string& sql) {
         case '*': tokens.emplace_back(TokenKind::STAR,   "*");  ++i; break;
         case '(': tokens.emplace_back(TokenKind::LPAREN, "(");  ++i; break;
         case ')': tokens.emplace_back(TokenKind::RPAREN, ")");  ++i; break;
-        case '+': tokens.emplace_back(TokenKind::PLUS,   "+");  ++i; break;
-        case '-': tokens.emplace_back(TokenKind::MINUS,     "-");  ++i; break;
+        case '+': tokens.emplace_back(TokenKind::PLUS,    "+");  ++i; break;
+        case '-': tokens.emplace_back(TokenKind::MINUS,   "-");  ++i; break;
+        case '/': tokens.emplace_back(TokenKind::SLASH,   "/");  ++i; break;
+        case '%': tokens.emplace_back(TokenKind::PERCENT, "%");  ++i; break;
         case ';': tokens.emplace_back(TokenKind::SEMICOLON, ";"); ++i; break;
         case '=': tokens.emplace_back(TokenKind::EQ,     "=");  ++i; break;
         case '>':
