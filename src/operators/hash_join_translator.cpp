@@ -41,28 +41,45 @@ HTEntry* RuntimeHashTable::matchAt(RuntimeHashTable* ht, int64_t idx) {
     return ht->matchBuffer[static_cast<size_t>(idx)];
 }
 
+int64_t RuntimeHashTable::semiExistsNe(RuntimeHashTable* ht, int64_t slot, int64_t outerVal) {
+    for (HTEntry* e : ht->matchBuffer) {
+        if (e->payloadData[slot] != outerVal) return 1;
+    }
+    return 0;
+}
+
 // ─── HashJoinTranslator ─────────────────────────────────────────────────────
 
 HashJoinTranslator::HashJoinTranslator(CompilationContext& ctx,
                                         OperatorTranslator* build,
                                         OperatorTranslator* probe,
-                                        IUSet bkeys, IUSet pkeys)
+                                        IUSet bkeys, IUSet pkeys,
+                                        JoinType jt,
+                                        IU* sfBuildIU, IU* sfProbeIU)
     : OperatorTranslator(ctx),
       buildSide(build), probeSide(probe),
       buildKeys(bkeys), probeKeys(pkeys),
-      hashTable(new RuntimeHashTable())
+      hashTable(new RuntimeHashTable()),
+      joinType(jt),
+      semiFilterBuildIU(sfBuildIU), semiFilterProbeIU(sfProbeIU)
 {
-    // Build payload IUs = all non-key build IUs
-    for (IU* iu : buildSide->outputIUs) {
-        bool isKey = false;
-        for (IU* k : buildKeys) if (k == iu) { isKey = true; break; }
-        if (!isKey) buildPayloadIUs.push_back(iu);
+    if (joinType == JoinType::Inner) {
+        // Build payload IUs = all non-key build IUs
+        for (IU* iu : buildSide->outputIUs) {
+            bool isKey = false;
+            for (IU* k : buildKeys) if (k == iu) { isKey = true; break; }
+            if (!isKey) buildPayloadIUs.push_back(iu);
+        }
+        // Output IUs = probe side all + build key IUs + build payload IUs
+        for (IU* iu : probeSide->outputIUs) outputIUs.push_back(iu);
+        for (IU* iu : buildKeys)            outputIUs.push_back(iu);
+        for (IU* iu : buildPayloadIUs)      outputIUs.push_back(iu);
+    } else {
+        // Semijoin: only store the correlated filter IU as payload (if any)
+        if (semiFilterBuildIU) buildPayloadIUs.push_back(semiFilterBuildIU);
+        // Output = probe side only (semijoin just filters, adds no build columns)
+        for (IU* iu : probeSide->outputIUs) outputIUs.push_back(iu);
     }
-
-    // Output IUs = probe side all + build key IUs + build payload IUs
-    for (IU* iu : probeSide->outputIUs) outputIUs.push_back(iu);
-    for (IU* iu : buildKeys)            outputIUs.push_back(iu);  // build keys accessible via payload
-    for (IU* iu : buildPayloadIUs)      outputIUs.push_back(iu);
 }
 
 void HashJoinTranslator::produce(OperatorTranslator* p) {
@@ -208,6 +225,53 @@ void HashJoinTranslator::consumeProbeSide(ConsumerScope& scope) {
         reinterpret_cast<uint64_t>(matchCountFn),
         {matchesPtr});
 
+    // ── Semijoin: check existence condition, then conditionally call parent ──
+    if (joinType != JoinType::Inner) {
+        IRValueRef zero = prog.addConstInt(0, IRType::Int64);
+
+        IRValueRef cond;
+        if (semiFilterBuildIU) {
+            // Correlated <> filter: call semiExistsNe
+            IRValueRef outerVal = scope.get(semiFilterProbeIU).valueRef;
+
+            using SemiExistsNeFn = int64_t(*)(RuntimeHashTable*, int64_t, int64_t);
+            static SemiExistsNeFn semiExistsNeFn = [](RuntimeHashTable* ht,
+                                                       int64_t slot,
+                                                       int64_t val) -> int64_t {
+                return RuntimeHashTable::semiExistsNe(ht, slot, val);
+            };
+
+            IRValueRef slotConst = prog.addConstInt(0, IRType::Int64);
+            IRValueRef existsResult = prog.addCall(IRType::Int64,
+                reinterpret_cast<uint64_t>(semiExistsNeFn),
+                {matchesPtr, slotConst, outerVal});
+
+            // LeftSemi: pass if some match satisfies filter; LeftAntiSemi: pass if none does
+            cond = prog.addBinary(
+                joinType == JoinType::LeftSemi ? Opcode::CmpNe : Opcode::CmpEq,
+                IRType::Bool, existsResult, zero);
+        } else {
+            // Simple semijoin: check matchCount > 0 (semi) or == 0 (anti)
+            cond = prog.addBinary(
+                joinType == JoinType::LeftSemi ? Opcode::CmpGt : Opcode::CmpEq,
+                IRType::Bool, totalMatches, zero);
+        }
+
+        uint32_t thenBlk = prog.addBlock("sj_then");
+        uint32_t exitBlk = prog.addBlock("sj_exit");
+        prog.addCondBranch(cond, thenBlk, exitBlk);
+
+        prog.setInsertionPoint(prog.currentFnIdx, thenBlk);
+        ConsumerScope semiScope;
+        semiScope.mergeFrom(scope);
+        if (parent) parent->consume(semiScope, this);
+        prog.addBranch(exitBlk);
+
+        prog.setInsertionPoint(prog.currentFnIdx, exitBlk);
+        return;
+    }
+
+    // ── Inner join: iterate all matches and emit one joined tuple per match ──
     using MatchAtFn = HTEntry*(*)(RuntimeHashTable*, int64_t);
     static MatchAtFn matchAtFn = [](RuntimeHashTable* ht, int64_t idx) -> HTEntry* {
         return RuntimeHashTable::matchAt(ht, idx);

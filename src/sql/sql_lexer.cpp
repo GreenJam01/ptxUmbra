@@ -35,6 +35,7 @@ static TokenKind lookupKeyword(const std::string& upper) {
     if (upper == "AVG")      return TokenKind::KW_AVG;
     if (upper == "MIN")      return TokenKind::KW_MIN;
     if (upper == "MAX")      return TokenKind::KW_MAX;
+    if (upper == "EXISTS")   return TokenKind::KW_EXISTS;
     return TokenKind::IDENT;
 }
 

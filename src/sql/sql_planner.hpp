@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 #include <memory>
 
 // ─── Result of planning ───────────────────────────────────────────────────────
@@ -69,5 +70,9 @@ private:
 
     // Emit IR code for an expression given the current ConsumerScope.
     SQLValue evalExpr(const Expr* e, ConsumerScope& scope);
+
+    // Build a semijoin (EXISTS) or anti-semijoin (NOT EXISTS) wrapping outerPlan.
+    OperatorTranslator* buildExistsSemijoin(const ExistsExpr& sub, bool negated,
+                                            OperatorTranslator* outerPlan);
 };
 

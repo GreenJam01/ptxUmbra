@@ -82,6 +82,9 @@ void QueryPlanner::collectAggFuncs(const Expr* e,
         for (auto& v : e->inList->list)
             collectAggFuncs(v.get(), out);
         return;
+    case ExprKind::Exists:
+        // Subquery aggregates are irrelevant to the outer query's aggregation.
+        return;
     default:
         return;
     }
@@ -117,6 +120,9 @@ void QueryPlanner::collectAliases(const Expr* e, std::vector<std::string>& out) 
     case ExprKind::InList:
         collectAliases(e->inList->value.get(), out);
         for (auto& v : e->inList->list) collectAliases(v.get(), out);
+        break;
+    case ExprKind::Exists:
+        // Don't traverse into the subquery — inner aliases are not outer aliases.
         break;
     default:
         break;
@@ -288,8 +294,132 @@ SQLValue QueryPlanner::evalExpr(const Expr* e, ConsumerScope& scope) {
         }
         break;
     }
+
+    case ExprKind::Exists:
+        throw std::runtime_error(
+            "EXISTS expression reached evalExpr — should have been handled by semijoin planning");
     }
     throw std::runtime_error("evalExpr: unhandled expression kind");
+}
+
+// ─── buildExistsSemijoin ──────────────────────────────────────────────────────
+// Builds a semijoin (EXISTS) or anti-semijoin (NOT EXISTS) on top of outerPlan.
+// The inner table is scanned separately and used as the build side.
+// Correlated equality predicates become join keys; correlated <> predicates
+// become payload-checked post-match filters; inner-only predicates are pushed
+// down as local filters on the build scan.
+OperatorTranslator* QueryPlanner::buildExistsSemijoin(const ExistsExpr& sub,
+                                                       bool negated,
+                                                       OperatorTranslator* outerPlan) {
+    if (sub.fromList.size() != 1)
+        throw std::runtime_error("EXISTS subquery must reference exactly one table");
+
+    const std::string& innerTableName = sub.fromList[0].tableName;
+    const std::string& innerAlias     = sub.fromList[0].alias;
+
+    const InMemoryTable* innerTbl = catalog.lookup(innerTableName);
+    auto* innerScan = new ScanTranslator(ctx, innerTbl);
+
+    // Collect outer alias names for classification
+    std::unordered_set<std::string> outerAliasSet;
+    for (auto& [a, _] : scans) outerAliasSet.insert(a);
+
+    // Determine which table a ColumnRef belongs to (inner vs outer).
+    // Classification is alias-first to avoid name collisions.
+    auto tryInnerIU = [&](const ColumnRef& ref) -> IU* {
+        if (!ref.tableAlias.empty()) {
+            if (ref.tableAlias != innerAlias) return nullptr;
+            try { return innerScan->getIU(ref.colName); } catch (...) { return nullptr; }
+        }
+        // Unqualified: try inner scan
+        try { return innerScan->getIU(ref.colName); } catch (...) { return nullptr; }
+    };
+
+    auto tryOuterIU = [&](const ColumnRef& ref) -> IU* {
+        if (!ref.tableAlias.empty()) {
+            if (!outerAliasSet.count(ref.tableAlias)) return nullptr;
+            auto it = scans.find(ref.tableAlias);
+            return (it != scans.end()) ? it->second->getIU(ref.colName) : nullptr;
+        }
+        // Unqualified: search all outer scans, error on ambiguity
+        IU* found = nullptr;
+        for (auto& [a, sc] : scans) {
+            try {
+                IU* iu = sc->getIU(ref.colName);
+                if (found) throw std::runtime_error(
+                    "Ambiguous column in EXISTS subquery: " + ref.colName);
+                found = iu;
+            } catch (const std::runtime_error& e) {
+                if (std::string(e.what()).find("Column not found") == std::string::npos) throw;
+            }
+        }
+        return found;
+    };
+
+    // Classify inner WHERE conjuncts
+    IUSet buildKeys, probeKeys;
+    IU* semiFilterBuildIU = nullptr;
+    IU* semiFilterProbeIU = nullptr;
+    std::vector<const Expr*> localFilters;
+
+    if (sub.whereExpr) {
+        std::vector<const Expr*> conjuncts;
+        flattenAnd(sub.whereExpr.get(), conjuncts);
+
+        for (const Expr* c : conjuncts) {
+            bool handled = false;
+            if (c->kind == ExprKind::BinOp &&
+                (c->binOp->op == BinOpKind::Eq || c->binOp->op == BinOpKind::Ne) &&
+                c->binOp->left->kind  == ExprKind::ColumnRef &&
+                c->binOp->right->kind == ExprKind::ColumnRef)
+            {
+                IU* lInner = tryInnerIU(c->binOp->left->colRef);
+                IU* lOuter = tryOuterIU(c->binOp->left->colRef);
+                IU* rInner = tryInnerIU(c->binOp->right->colRef);
+                IU* rOuter = tryOuterIU(c->binOp->right->colRef);
+
+                IU* innerIU = nullptr, *outerIU = nullptr;
+                if (lInner && rOuter) { innerIU = lInner; outerIU = rOuter; }
+                else if (rInner && lOuter) { innerIU = rInner; outerIU = lOuter; }
+
+                if (innerIU && outerIU) {
+                    if (c->binOp->op == BinOpKind::Eq) {
+                        buildKeys.push_back(innerIU);
+                        probeKeys.push_back(outerIU);
+                    } else {
+                        // Correlated <> predicate (only one supported per semijoin)
+                        semiFilterBuildIU = innerIU;
+                        semiFilterProbeIU = outerIU;
+                    }
+                    handled = true;
+                }
+            }
+            if (!handled) localFilters.push_back(c);
+        }
+    }
+
+    // Temporarily register inner alias in scans so evalExpr can resolve inner refs
+    // (needed when building the local filter SelectTranslator lambda).
+    scans[innerAlias] = innerScan;
+
+    OperatorTranslator* innerOp = innerScan;
+    if (!localFilters.empty()) {
+        auto lf = localFilters;
+        innerOp = new SelectTranslator(ctx, innerOp,
+            [this, lf](ConsumerScope& scope) -> SQLValue {
+                SQLValue result = evalExpr(lf[0], scope);
+                for (size_t i = 1; i < lf.size(); ++i) {
+                    Bool b = result.asBool() && evalExpr(lf[i], scope).asBool();
+                    result = {b.ref, NullRef, SQLType::Bool, &ctx.codegen};
+                }
+                return result;
+            });
+    }
+
+    JoinType jt = negated ? JoinType::LeftAntiSemi : JoinType::LeftSemi;
+    return new HashJoinTranslator(ctx, innerOp, outerPlan,
+                                  buildKeys, probeKeys,
+                                  jt, semiFilterBuildIU, semiFilterProbeIU);
 }
 
 // ─── plan() ──────────────────────────────────────────────────────────────────
@@ -309,21 +439,39 @@ PlanResult QueryPlanner::plan(const SelectStmt& stmt) {
     // ── Phase 2: Classify WHERE conjuncts ────────────────────────────────────
     // conjuncts referencing 1 alias → per-alias filter list
     // conjuncts referencing 2 aliases with root Eq(col, col) → join keys
+    // EXISTS/NOT EXISTS → semijoin clauses (handled after regular join tree)
     // anything else → post-join filter
     struct JoinKey {
         std::string buildAlias, probeAlias;
         IU* buildIU; IU* probeIU;
     };
+    struct ExistsClause {
+        const ExistsExpr* sub;
+        bool negated;
+    };
     // per-alias filter conjuncts
     std::unordered_map<std::string, std::vector<const Expr*>> filterConjuncts;
     std::vector<JoinKey>     joinKeys;
     std::vector<const Expr*> postJoinFilters;
+    std::vector<ExistsClause> existsClauses;
 
     if (stmt.whereExpr) {
         std::vector<const Expr*> conjuncts;
         flattenAnd(stmt.whereExpr.get(), conjuncts);
 
         for (const Expr* c : conjuncts) {
+            // Detect EXISTS / NOT EXISTS → semijoin (handled after join tree)
+            if (c->kind == ExprKind::Exists) {
+                existsClauses.push_back({c->exists.get(), /*negated=*/false});
+                continue;
+            }
+            if (c->kind == ExprKind::UnaryOp &&
+                c->unaryOp->op == UnaryOpKind::Not &&
+                c->unaryOp->arg->kind == ExprKind::Exists) {
+                existsClauses.push_back({c->unaryOp->arg->exists.get(), /*negated=*/true});
+                continue;
+            }
+
             // First check: is this an equality between two column refs?
             // If so, try to classify as a join key regardless of whether
             // columns are qualified (c.col) or unqualified (col).
@@ -486,6 +634,11 @@ PlanResult QueryPlanner::plan(const SelectStmt& stmt) {
                 }
                 return result;
             });
+    }
+
+    // Apply EXISTS / NOT EXISTS semijoins (each wraps the current planRoot as probe side)
+    for (const ExistsClause& ec : existsClauses) {
+        planRoot = buildExistsSemijoin(*ec.sub, ec.negated, planRoot);
     }
 
     // ── Phase 3.5: GROUP BY / Aggregate planning ──────────────────────────────

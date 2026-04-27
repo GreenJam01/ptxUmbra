@@ -51,7 +51,13 @@ struct RuntimeHashTable {
 
     static int64_t matchCount(RuntimeHashTable* ht);
     static HTEntry* matchAt(RuntimeHashTable* ht, int64_t idx);
+
+    // Returns 1 if any entry in matchBuffer has payloadData[slot] != outerVal; 0 otherwise.
+    static int64_t semiExistsNe(RuntimeHashTable* ht, int64_t slot, int64_t outerVal);
 };
+
+// Join type for hash join: inner join or semijoin variants.
+enum class JoinType { Inner, LeftSemi, LeftAntiSemi };
 
 class HashJoinTranslator : public OperatorTranslator {
     OperatorTranslator* buildSide;
@@ -64,6 +70,10 @@ class HashJoinTranslator : public OperatorTranslator {
     // Runtime hash table (lives in CompilationContext memory for the query)
     RuntimeHashTable* hashTable;
 
+    JoinType joinType = JoinType::Inner;
+    IU* semiFilterBuildIU = nullptr;  // inner IU for correlated <> filter
+    IU* semiFilterProbeIU = nullptr;  // outer IU for correlated <> filter
+
     // IUs produced by the join (both sides)
     IUSet buildPayloadIUs;  // non-key IUs from build side
 
@@ -72,7 +82,10 @@ public:
                        OperatorTranslator* buildSide,
                        OperatorTranslator* probeSide,
                        IUSet buildKeys,
-                       IUSet probeKeys);
+                       IUSet probeKeys,
+                       JoinType joinType = JoinType::Inner,
+                       IU* semiFilterBuildIU = nullptr,
+                       IU* semiFilterProbeIU = nullptr);
 
     ~HashJoinTranslator() { delete hashTable; }
 

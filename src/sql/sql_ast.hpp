@@ -20,6 +20,7 @@ enum class ExprKind {
     AggFunc,      // SUM/COUNT/AVG/MIN/MAX
     Between,      // x BETWEEN lo AND hi
     InList,       // x IN (v1, v2, ...)
+    Exists,       // EXISTS (SELECT ... FROM t WHERE ...) / NOT EXISTS (via UnaryOp NOT)
 };
 
 enum class BinOpKind {
@@ -47,6 +48,19 @@ struct Expr;
 struct ColumnRef {
     std::string tableAlias;  // empty if unqualified
     std::string colName;
+};
+
+// ─── FROM item (table reference with optional alias) ──────────────────────────
+// Defined early so ExistsExpr can reference it.
+struct TableRef {
+    std::string tableName;
+    std::string alias;      // may equal tableName if no alias given
+};
+
+// ─── EXISTS subquery (stores FROM + WHERE; SELECT list irrelevant for semijoin)
+struct ExistsExpr {
+    std::vector<TableRef>  fromList;
+    std::unique_ptr<Expr>  whereExpr;  // may be null
 };
 
 struct BinOpExpr {
@@ -90,6 +104,7 @@ struct Expr {
     std::unique_ptr<AggFuncExpr> aggFunc;
     std::unique_ptr<BetweenExpr> between;
     std::unique_ptr<InListExpr>  inList;
+    std::unique_ptr<ExistsExpr>  exists;
 };
 
 // ─── Order by item ────────────────────────────────────────────────────────────
@@ -104,12 +119,6 @@ struct SelectItem {
     bool isStar = false;             // SELECT *
     std::unique_ptr<Expr> expr;      // the expression
     std::string alias;               // AS alias (may be empty)
-};
-
-// ─── FROM item (table reference with optional alias) ──────────────────────────
-struct TableRef {
-    std::string tableName;
-    std::string alias;      // may equal tableName if no alias given
 };
 
 // ─── Top-level SELECT statement ───────────────────────────────────────────────

@@ -171,8 +171,19 @@ order by revenue desc, o_orderdate
 limit 10
 )", tables);
 
-    std::cout << "=== Q4: Order Priority Checking ===\n  SKIP: requires EXISTS subquery\n\n";
-
+    runTpchQuery("Q4: Order Priority Checking", R"(
+select o_orderpriority, count(*) as order_count
+from orders
+where o_orderdate >= 19930701
+  and o_orderdate < 19931001
+  and exists (
+    select * from lineitem
+    where l_orderkey = o_orderkey
+      and l_commitdate < l_receiptdate
+  )
+group by o_orderpriority
+order by o_orderpriority
+)", tables);
     // Q5
     runTpchQuery("Q5: Local Supplier Volume", R"(
 select n_name,
@@ -253,7 +264,30 @@ where p_partkey = l_partkey
 )", tables);
 
     std::cout << "=== Q20: Potential Part Promotion ===\n  SKIP: requires IN subquery\n\n";
-    std::cout << "=== Q21: Suppliers Who Kept Orders Waiting ===\n  SKIP: requires EXISTS subquery\n\n";
+    runTpchQuery("Q21: Suppliers Who Kept Orders Waiting", R"(
+select s_name, count(*) as numwait
+from supplier, lineitem l1, orders, nation
+where s_suppkey = l1.l_suppkey
+  and o_orderkey = l1.l_orderkey
+  and o_orderstatus = 'F'
+  and l1.l_receiptdate > l1.l_commitdate
+  and exists (
+    select * from lineitem l2
+    where l2.l_orderkey = l1.l_orderkey
+      and l2.l_suppkey <> l1.l_suppkey
+  )
+  and not exists (
+    select * from lineitem l3
+    where l3.l_orderkey = l1.l_orderkey
+      and l3.l_suppkey <> l1.l_suppkey
+      and l3.l_receiptdate > l3.l_commitdate
+  )
+  and s_nationkey = n_nationkey
+  and n_name = 'SAUDI ARABIA'
+group by s_name
+order by numwait desc, s_name
+limit 100
+)", tables);
     std::cout << "=== Q22: Global Sales Opportunity ===\n  SKIP: requires SUBSTRING + derived table\n\n";
 
     return 0;

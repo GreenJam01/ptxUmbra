@@ -31,6 +31,7 @@ enum class TokenKind {
     KW_AVG,
     KW_MIN,
     KW_MAX,
+    KW_EXISTS,
 
     // Identifiers and literals
     IDENT,       // table/column names

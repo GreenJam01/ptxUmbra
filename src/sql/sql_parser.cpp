@@ -36,6 +36,10 @@ public:
 
     // ── Top-level: SELECT ────────────────────────────────────────────────────
     SelectStmt parseSelect() {
+        return parseSelectCore(/*topLevel=*/true);
+    }
+
+    SelectStmt parseSelectCore(bool topLevel) {
         expect(TokenKind::KW_SELECT, "Expected SELECT");
 
         SelectStmt stmt;
@@ -91,7 +95,7 @@ public:
         // Optional trailing semicolon
         tryConsume(TokenKind::SEMICOLON);
 
-        if (!at(TokenKind::END_OF_INPUT))
+        if (topLevel && !at(TokenKind::END_OF_INPUT))
             throw std::runtime_error(
                 "Unexpected token after query: '" + peek().text + "'");
 
@@ -304,11 +308,24 @@ private:
             return makeUnaryOp(UnaryOpKind::Neg, std::move(arg));
         }
 
+        // EXISTS (SELECT ... FROM t WHERE ...) — semijoin
+        if (at(TokenKind::KW_EXISTS)) {
+            consume();
+            expect(TokenKind::LPAREN, "Expected '(' after EXISTS");
+            SelectStmt inner = parseSelectCore(/*topLevel=*/false);
+            expect(TokenKind::RPAREN, "Expected ')' after EXISTS subquery");
+            auto e = std::make_unique<Expr>();
+            e->kind   = ExprKind::Exists;
+            e->exists = std::make_unique<ExistsExpr>();
+            e->exists->fromList  = std::move(inner.fromList);
+            e->exists->whereExpr = std::move(inner.whereExpr);
+            return e;
+        }
+
         // Aggregate functions
         if (at(TokenKind::KW_SUM) || at(TokenKind::KW_COUNT) ||
             at(TokenKind::KW_AVG) || at(TokenKind::KW_MIN)   ||
-            at(TokenKind::KW_MAX)) {
-            AggFuncKind kind;
+            at(TokenKind::KW_MAX)) {            AggFuncKind kind;
             switch (peek().kind) {
             case TokenKind::KW_SUM:   kind = AggFuncKind::Sum;   break;
             case TokenKind::KW_COUNT: kind = AggFuncKind::Count; break;
