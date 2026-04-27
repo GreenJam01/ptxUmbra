@@ -18,8 +18,8 @@ enum class AggKind { Sum, CountStar, Count, Min, Max, Avg };
 // Runtime aggregate hash table — called from JIT via Call IR instructions.
 struct RuntimeAggTable {
     struct Entry {
-        int64_t keys[4] = {};
-        int64_t accs[8] = {};
+        std::vector<int64_t> keys;
+        std::vector<int64_t> accs;
     };
 
     std::unordered_map<uint64_t, std::vector<size_t>> index;
@@ -41,8 +41,7 @@ struct RuntimeAggTable {
 
     // Proxy functions called from JIT code (fixed arity trampolines)
     static void upsert(RuntimeAggTable* tbl, uint64_t hash,
-                       int64_t k0, int64_t k1, int64_t k2, int64_t k3,
-                       int64_t a0, int64_t a1, int64_t a2, int64_t a3);
+                       const int64_t* keys, const int64_t* aggArgs);
 
     static int64_t numGroups(RuntimeAggTable* tbl);
     static int64_t getKey(RuntimeAggTable* tbl, int64_t idx, int64_t keySlot);
@@ -95,4 +94,7 @@ private:
 
     void consumeChild(ConsumerScope& scope);
     void emitOutput();
+
+    std::vector<int64_t> keyBuf_;
+    std::vector<int64_t> accBuf_;
 };

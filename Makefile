@@ -37,7 +37,7 @@ COMMON_SRCS = src/ir/umbra_ir.cpp \
 APP_SRCS = src/main.cpp $(COMMON_SRCS) $(ASMJIT_SRCS)
 TEST_SRCS = tests/test_runner.cpp $(COMMON_SRCS) $(ASMJIT_SRCS)
 
-.PHONY: all run demo test clean
+.PHONY: all run demo test clean tpch
 
 all: $(BIN)
 
@@ -60,3 +60,13 @@ test: $(TEST_BIN)
 
 clean:
 	rm -rf bin umbra-demo
+
+TPCH_RUNNER_BIN = bin/tpch_runner
+
+tpch: $(TPCH_RUNNER_BIN)
+
+$(TPCH_RUNNER_BIN): tests/tpch_runner.cpp $(COMMON_SRCS) $(ASMJIT_SRCS) | bin/
+	$(CXX) $(CXXFLAGS_RELEASE) -o $@ $^
+
+bin/:
+	mkdir -p bin

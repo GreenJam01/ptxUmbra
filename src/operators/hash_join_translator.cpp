@@ -7,18 +7,22 @@
 void RuntimeHashTable::insert(RuntimeHashTable* ht, uint64_t hash,
                                const int64_t* keys, const int64_t* payload,
                                int numKeys, int numPayload) {
+    HTEntry e;
+    for (int i = 0; i < numKeys;    ++i) e.keyData[i]     = keys[i];
+    for (int i = 0; i < numPayload; ++i) e.payloadData[i] = payload[i];
+    int32_t newIdx = static_cast<int32_t>(ht->entries.size());
     size_t bucket = hash % NUM_BUCKETS;
-    HTEntry entry;
-    for (int i = 0; i < numKeys; ++i)    entry.keyData.push_back(keys[i]);
-    for (int i = 0; i < numPayload; ++i) entry.payloadData.push_back(payload[i]);
-    ht->buckets[bucket].push_back(std::move(entry));
+    ht->entries.push_back(e);
+    ht->nexts.push_back(ht->heads[bucket]);
+    ht->heads[bucket] = newIdx;
 }
 
 RuntimeHashTable* RuntimeHashTable::lookupAll(RuntimeHashTable* ht, uint64_t hash,
                                                const int64_t* probeKeys, int numKeys) {
     size_t bucket = hash % NUM_BUCKETS;
     ht->matchBuffer.clear();
-    for (HTEntry& entry : ht->buckets[bucket]) {
+    for (int32_t idx = ht->heads[bucket]; idx != -1; idx = ht->nexts[idx]) {
+        HTEntry& entry = ht->entries[static_cast<size_t>(idx)];
         bool match = true;
         for (int i = 0; i < numKeys && match; ++i)
             if (entry.keyData[i] != probeKeys[i]) match = false;
@@ -111,35 +115,42 @@ void HashJoinTranslator::consumeBuildSide(ConsumerScope& scope) {
     hashTable->numKeyFields     = nKeys;
     hashTable->numPayloadFields = nPayload;
 
-    // Build call args: (ht, hash, k0..k3, p0..p3) — keys and payloads each padded to 4
-    IRValueRef zero4 = prog.addConstInt(0, IRType::Int64);
-    std::vector<IRValueRef> callArgs = {htPtr, hash.ref};
-    // Keys: up to 4 slots
-    for (const SQLValue& kv : keyVals)     callArgs.push_back(kv.valueRef);
-    while ((int)callArgs.size() < 2 + 4)   callArgs.push_back(zero4);
-    // Payloads: up to 4 slots
-    for (const SQLValue& pv : payloadVals) callArgs.push_back(pv.valueRef);
-    while ((int)callArgs.size() < 2 + 4 + 4) callArgs.push_back(zero4);
+    // Initialize buffers (at translation time, size is now known)
+    buildKeyBuf_.resize(nKeys == 0 ? 1 : nKeys, 0);
+    buildPayBuf_.resize(nPayload == 0 ? 1 : nPayload, 0);
+
+    // Store keys into buildKeyBuf_
+    for (int i = 0; i < nKeys; ++i) {
+        IRValueRef addr = prog.addConstInt(
+            reinterpret_cast<int64_t>(&buildKeyBuf_[i]), IRType::Ptr);
+        prog.addStore(addr, keyVals[i].valueRef);
+    }
+    // Store payload into buildPayBuf_
+    for (int i = 0; i < nPayload; ++i) {
+        IRValueRef addr = prog.addConstInt(
+            reinterpret_cast<int64_t>(&buildPayBuf_[i]), IRType::Ptr);
+        prog.addStore(addr, payloadVals[i].valueRef);
+    }
+
+    IRValueRef keyBufPtr = prog.addConstInt(
+        reinterpret_cast<int64_t>(buildKeyBuf_.data()), IRType::Ptr);
+    IRValueRef payBufPtr = prog.addConstInt(
+        reinterpret_cast<int64_t>(buildPayBuf_.data()), IRType::Ptr);
+    IRValueRef nKeysRef  = prog.addConstInt(nKeys, IRType::Int64);
+    IRValueRef nPayRef   = prog.addConstInt(nPayload, IRType::Int64);
 
     using InsertFn = void(*)(RuntimeHashTable*, uint64_t,
-                              int64_t, int64_t, int64_t, int64_t,
-                              int64_t, int64_t, int64_t, int64_t);
-
-    // Maximum 4 keys + 4 payload for this POC
+                              const int64_t*, const int64_t*, int64_t, int64_t);
     static InsertFn insertFn = [](RuntimeHashTable* ht, uint64_t hash,
-                                   int64_t k0, int64_t k1,
-                                   int64_t k2, int64_t k3,
-                                   int64_t p0, int64_t p1,
-                                   int64_t p2, int64_t p3) {
-        int64_t keys[4]    = {k0, k1, k2, k3};
-        int64_t payload[4] = {p0, p1, p2, p3};
+                                   const int64_t* keys, const int64_t* payload,
+                                   int64_t nk, int64_t np) {
         RuntimeHashTable::insert(ht, hash, keys, payload,
-                                  ht->numKeyFields, ht->numPayloadFields);
+                                  static_cast<int>(nk), static_cast<int>(np));
     };
 
     prog.addCall(IRType::Void,
                   reinterpret_cast<uint64_t>(insertFn),
-                  callArgs);
+                  {htPtr, hash.ref, keyBufPtr, payBufPtr, nKeysRef, nPayRef});
 }
 
 void HashJoinTranslator::consumeProbeSide(ConsumerScope& scope) {
@@ -164,24 +175,29 @@ void HashJoinTranslator::consumeProbeSide(ConsumerScope& scope) {
     int nKeys = (int)probeKeyVals.size();
     hashTable->numKeyFields = nKeys;
 
-    using LookupAllFn = RuntimeHashTable*(*)(RuntimeHashTable*, uint64_t,
-                                             int64_t, int64_t, int64_t, int64_t);
-    static LookupAllFn lookupAllFn = [](RuntimeHashTable* ht, uint64_t hash,
-                                        int64_t k0, int64_t k1,
-                                        int64_t k2, int64_t k3) -> RuntimeHashTable* {
-        int64_t keys[4] = {k0, k1, k2, k3};
-        return RuntimeHashTable::lookupAll(ht, hash, keys, ht->numKeyFields);
-    };
+    probeBuf_.resize(nKeys == 0 ? 1 : nKeys, 0);
 
-    std::vector<IRValueRef> lookupArgs = {htPtr, hash.ref};
-    for (const SQLValue& kv : probeKeyVals) lookupArgs.push_back(kv.valueRef);
-    while (lookupArgs.size() < 2 + 4) {
-        lookupArgs.push_back(prog.addConstInt(0, IRType::Int64));
+    // Store probe keys into probeBuf_
+    for (int i = 0; i < nKeys; ++i) {
+        IRValueRef addr = prog.addConstInt(
+            reinterpret_cast<int64_t>(&probeBuf_[i]), IRType::Ptr);
+        prog.addStore(addr, probeKeyVals[i].valueRef);
     }
 
+    IRValueRef probeBufPtr = prog.addConstInt(
+        reinterpret_cast<int64_t>(probeBuf_.data()), IRType::Ptr);
+    IRValueRef nKeysRef = prog.addConstInt(nKeys, IRType::Int64);
+
+    using LookupAllFn = RuntimeHashTable*(*)(RuntimeHashTable*, uint64_t,
+                                              const int64_t*, int64_t);
+    static LookupAllFn lookupAllFn = [](RuntimeHashTable* ht, uint64_t hash,
+                                         const int64_t* keys, int64_t nk) -> RuntimeHashTable* {
+        return RuntimeHashTable::lookupAll(ht, hash, keys, static_cast<int>(nk));
+    };
+
     IRValueRef matchesPtr = prog.addCall(IRType::Ptr,
-                                         reinterpret_cast<uint64_t>(lookupAllFn),
-                                         lookupArgs);
+                                          reinterpret_cast<uint64_t>(lookupAllFn),
+                                          {htPtr, hash.ref, probeBufPtr, nKeysRef});
 
     using MatchCountFn = int64_t(*)(RuntimeHashTable*);
     static MatchCountFn matchCountFn = [](RuntimeHashTable* ht) -> int64_t {

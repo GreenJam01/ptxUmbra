@@ -1,0 +1,260 @@
+#include <iostream>
+#include <fstream>
+#include <sstream>
+#include <iomanip>
+#include <chrono>
+#include <string>
+#include <vector>
+#include <memory>
+#include <cstring>
+
+#include "../src/io/csv_loader.hpp"
+#include "../src/sql/sql_runner.hpp"
+#include "../src/operators/scan_translator.hpp"
+
+// Global string dict for all tables
+static StringDict g_strings;
+
+static void mergeDict(const StringDict& d) {
+    for (auto& [s, h] : d.strToId) {
+        g_strings.strToId[s] = h;
+        g_strings.idToStr[h] = s;
+    }
+}
+
+static std::string formatValue(int64_t v, SQLType t) {
+    if (t == SQLType::Varchar) {
+        return g_strings.lookup(v);
+    } else if (t == SQLType::Double) {
+        double d;
+        std::memcpy(&d, &v, sizeof(d));
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(2) << d;
+        return oss.str();
+    } else {
+        return std::to_string(v);
+    }
+}
+
+static void printResult(const QueryResult& qr, double ms) {
+    std::cout << "  ";
+    for (auto& col : qr.columnNames)
+        std::cout << std::left << std::setw(22) << col.substr(0, 21);
+    std::cout << "\n  ";
+    for (size_t i = 0; i < qr.columnNames.size(); ++i)
+        std::cout << std::string(22, '-');
+    std::cout << "\n";
+
+    size_t shown = std::min(qr.rows.size(), size_t(25));
+    for (size_t r = 0; r < shown; ++r) {
+        std::cout << "  ";
+        for (size_t c = 0; c < qr.rows[r].size(); ++c) {
+            SQLType t = (c < qr.columnTypes.size()) ? qr.columnTypes[c] : SQLType::Integer;
+            std::cout << std::left << std::setw(22) << formatValue(qr.rows[r][c], t).substr(0, 21);
+        }
+        std::cout << "\n";
+    }
+    if (qr.rows.size() > shown)
+        std::cout << "  ... (" << (qr.rows.size() - shown) << " more)\n";
+    std::cout << "  (" << qr.rows.size() << " rows, "
+              << std::fixed << std::setprecision(0) << ms << " ms)\n\n";
+}
+
+static void runTpchQuery(const std::string& name, const std::string& sql,
+                     const std::vector<const InMemoryTable*>& tables) {
+    std::cout << "=== " << name << " ===\n";
+    auto t0 = std::chrono::steady_clock::now();
+    try {
+        QueryResult qr = runQuery(sql, tables);
+        auto t1 = std::chrono::steady_clock::now();
+        double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        printResult(qr, ms);
+    } catch (const std::exception& ex) {
+        std::cout << "  ERROR: " << ex.what() << "\n\n";
+    }
+}
+
+int main(int argc, char* argv[]) {
+    std::string dataDir = (argc > 1) ? argv[1] : "/home/schuele/sf1";
+
+    std::cout << "TPC-H Query Runner\n";
+    std::cout << "Data directory: " << dataDir << "\n\n";
+
+    std::vector<std::unique_ptr<CSVTable>> csvTables;
+    std::vector<const InMemoryTable*> tables;
+
+    auto loadTable = [&](const std::string& filename, const std::string& name,
+                          const std::vector<std::string>& cols) {
+        std::string path = dataDir + "/" + filename;
+        std::cout << "Loading " << name << "... ";
+        std::cout.flush();
+        auto t0 = std::chrono::steady_clock::now();
+        try {
+            auto csv = std::make_unique<CSVTable>(loadTBL(path, name, cols));
+            auto t1 = std::chrono::steady_clock::now();
+            double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            std::cout << csv->table.numRows << " rows ("
+                      << std::fixed << std::setprecision(0) << ms << " ms)\n";
+            mergeDict(csv->strings);
+            tables.push_back(&csv->table);
+            csvTables.push_back(std::move(csv));
+        } catch (const std::exception& ex) {
+            std::cout << "FAILED: " << ex.what() << "\n";
+        }
+    };
+
+    loadTable("lineitem.tbl", "lineitem", {
+        "l_orderkey", "l_partkey", "l_suppkey", "l_linenumber",
+        "l_quantity", "l_extendedprice", "l_discount", "l_tax",
+        "l_returnflag", "l_linestatus", "l_shipdate", "l_commitdate",
+        "l_receiptdate", "l_shipinstruct", "l_shipmode", "l_comment"
+    });
+    loadTable("orders.tbl", "orders", {
+        "o_orderkey", "o_custkey", "o_orderstatus", "o_totalprice",
+        "o_orderdate", "o_orderpriority", "o_clerk", "o_shippriority", "o_comment"
+    });
+    loadTable("customer.tbl", "customer", {
+        "c_custkey", "c_name", "c_address", "c_nationkey",
+        "c_phone", "c_acctbal", "c_mktsegment", "c_comment"
+    });
+    loadTable("part.tbl", "part", {
+        "p_partkey", "p_name", "p_mfgr", "p_brand", "p_type",
+        "p_size", "p_container", "p_retailprice", "p_comment"
+    });
+    loadTable("partsupp.tbl", "partsupp", {
+        "ps_partkey", "ps_suppkey", "ps_availqty", "ps_supplycost", "ps_comment"
+    });
+    loadTable("supplier.tbl", "supplier", {
+        "s_suppkey", "s_name", "s_address", "s_nationkey",
+        "s_phone", "s_acctbal", "s_comment"
+    });
+    loadTable("nation.tbl", "nation", {
+        "n_nationkey", "n_name", "n_regionkey", "n_comment"
+    });
+    loadTable("region.tbl", "region", {
+        "r_regionkey", "r_name", "r_comment"
+    });
+    std::cout << "\n";
+
+    // Q1
+    runTpchQuery("Q1: Pricing Summary Report", R"(
+select l_returnflag, l_linestatus,
+  sum(l_quantity) as sum_qty,
+  sum(l_extendedprice) as sum_base_price,
+  sum(l_extendedprice * (1 - l_discount)) as sum_disc_price,
+  sum(l_extendedprice * (1 - l_discount) * (1 + l_tax)) as sum_charge,
+  avg(l_quantity) as avg_qty,
+  avg(l_extendedprice) as avg_price,
+  avg(l_discount) as avg_disc,
+  count(*) as count_order
+from lineitem
+where l_shipdate <= 19980902
+group by l_returnflag, l_linestatus
+order by l_returnflag, l_linestatus
+)", tables);
+
+    std::cout << "=== Q2: Minimum Cost Supplier ===\n  SKIP: requires correlated subquery\n\n";
+
+    // Q3
+    runTpchQuery("Q3: Shipping Priority", R"(
+select l_orderkey,
+  sum(l_extendedprice * (1 - l_discount)) as revenue,
+  o_orderdate, o_shippriority
+from customer, orders, lineitem
+where c_mktsegment = 'BUILDING'
+  and c_custkey = o_custkey
+  and l_orderkey = o_orderkey
+  and o_orderdate < 19950315
+  and l_shipdate > 19950315
+group by l_orderkey, o_orderdate, o_shippriority
+order by revenue desc, o_orderdate
+limit 10
+)", tables);
+
+    std::cout << "=== Q4: Order Priority Checking ===\n  SKIP: requires EXISTS subquery\n\n";
+
+    // Q5
+    runTpchQuery("Q5: Local Supplier Volume", R"(
+select n_name,
+  sum(l_extendedprice * (1 - l_discount)) as revenue
+from customer, orders, lineitem, supplier, nation, region
+where c_custkey = o_custkey
+  and l_orderkey = o_orderkey
+  and l_suppkey = s_suppkey
+  and c_nationkey = s_nationkey
+  and s_nationkey = n_nationkey
+  and n_regionkey = r_regionkey
+  and r_name = 'ASIA'
+  and o_orderdate >= 19940101
+  and o_orderdate < 19950101
+group by n_name
+order by revenue desc
+)", tables);
+
+    // Q6
+    runTpchQuery("Q6: Forecasting Revenue Change", R"(
+select sum(l_extendedprice * l_discount) as revenue
+from lineitem
+where l_shipdate >= 19940101
+  and l_shipdate < 19950101
+  and l_discount between 0.05 and 0.07
+  and l_quantity < 24.0
+)", tables);
+
+    std::cout << "=== Q7: Volume Shipping ===\n  SKIP: requires derived table subquery\n\n";
+    std::cout << "=== Q8: National Market Share ===\n  SKIP: requires CASE expression\n\n";
+    std::cout << "=== Q9: Product Type Profit Measure ===\n  SKIP: requires derived table subquery\n\n";
+
+    // Q10
+    runTpchQuery("Q10: Returned Item Reporting", R"(
+select c_custkey, c_name,
+  sum(l_extendedprice * (1 - l_discount)) as revenue,
+  c_acctbal, n_name, c_address, c_phone, c_comment
+from customer, orders, lineitem, nation
+where c_custkey = o_custkey
+  and l_orderkey = o_orderkey
+  and o_orderdate >= 19931001
+  and o_orderdate < 19940101
+  and l_returnflag = 'R'
+  and c_nationkey = n_nationkey
+group by c_custkey, c_name, c_acctbal, c_phone, n_name, c_address, c_comment
+order by revenue desc
+limit 20
+)", tables);
+
+    std::cout << "=== Q11: Important Stock Identification ===\n  SKIP: requires subquery in HAVING\n\n";
+    std::cout << "=== Q12: Shipping Modes and Order Priority ===\n  SKIP: requires CASE expression\n\n";
+    std::cout << "=== Q13: Customer Distribution ===\n  SKIP: requires LEFT JOIN + derived table\n\n";
+    std::cout << "=== Q14: Promotion Effect ===\n  SKIP: requires CASE expression\n\n";
+    std::cout << "=== Q15: Top Supplier ===\n  SKIP: requires CREATE VIEW\n\n";
+    std::cout << "=== Q16: Parts/Supplier Relationship ===\n  SKIP: requires NOT IN subquery\n\n";
+    std::cout << "=== Q17: Small-Quantity-Order Revenue ===\n  SKIP: requires correlated subquery\n\n";
+    std::cout << "=== Q18: Large Volume Customer ===\n  SKIP: requires IN subquery\n\n";
+
+    // Q19
+    runTpchQuery("Q19: Discounted Revenue", R"(
+select sum(l_extendedprice * (1 - l_discount)) as revenue
+from lineitem, part
+where p_partkey = l_partkey
+  and l_shipinstruct = 'DELIVER IN PERSON'
+  and l_shipmode in ('AIR', 'AIR REG')
+  and ((p_brand = 'Brand#12'
+        and p_container in ('SM CASE', 'SM BOX', 'SM PACK', 'SM PKG')
+        and l_quantity >= 1.0 and l_quantity <= 11.0
+        and p_size between 1 and 5)
+    or (p_brand = 'Brand#23'
+        and p_container in ('MED BAG', 'MED BOX', 'MED PKG', 'MED PACK')
+        and l_quantity >= 10.0 and l_quantity <= 20.0
+        and p_size between 1 and 10)
+    or (p_brand = 'Brand#34'
+        and p_container in ('LG CASE', 'LG BOX', 'LG PACK', 'LG PKG')
+        and l_quantity >= 20.0 and l_quantity <= 30.0
+        and p_size between 1 and 15))
+)", tables);
+
+    std::cout << "=== Q20: Potential Part Promotion ===\n  SKIP: requires IN subquery\n\n";
+    std::cout << "=== Q21: Suppliers Who Kept Orders Waiting ===\n  SKIP: requires EXISTS subquery\n\n";
+    std::cout << "=== Q22: Global Sales Opportunity ===\n  SKIP: requires SUBSTRING + derived table\n\n";
+
+    return 0;
+}

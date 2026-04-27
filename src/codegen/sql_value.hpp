@@ -62,6 +62,12 @@ namespace SQLRuntime {
     static int64_t idiv(int64_t a, int64_t b) { return b != 0 ? a / b : 0; }
     static int64_t imod(int64_t a, int64_t b) { return b != 0 ? a % b : 0; }
     static int64_t ineg(int64_t a) { return -a; }
+    static int64_t itof(int64_t a) {
+        double d = static_cast<double>(a);
+        int64_t bits;
+        std::memcpy(&bits, &d, sizeof(bits));
+        return bits;
+    }
 }
 
 // ─── SQLValue ─────────────────────────────────────────────────────────────────
@@ -78,6 +84,14 @@ struct SQLValue {
     UInt64 asUInt64() const { return {valueRef, ctx}; }
     Bool   asBool() const  { return {valueRef, ctx}; }
 
+    // Ensure value is float bits (converts integer to double bits if needed).
+    // Must only be called when emitting float operations.
+    IRValueRef asFloatBits() const {
+        if (sqlType == SQLType::Double) return valueRef;
+        return ctx->prog.addCall(IRType::Int64,
+            reinterpret_cast<uint64_t>(SQLRuntime::itof), {valueRef});
+    }
+
     // NULL propagation: result is NULL if either operand is NULL
     SQLValue propagateNull(IRValueRef resultRef, SQLType rtype) const;
     static SQLValue propagateNull2(const SQLValue& a, const SQLValue& b,
@@ -91,7 +105,7 @@ struct SQLValue {
         if (isFloat) {
             r = ctx->prog.addCall(IRType::Int64,
                 reinterpret_cast<uint64_t>(SQLRuntime::fadd),
-                {valueRef, other.valueRef});
+                {asFloatBits(), other.asFloatBits()});
         } else {
             r = ctx->emitBinary(Opcode::Add, IRType::Int64, valueRef, other.valueRef);
         }
@@ -105,7 +119,7 @@ struct SQLValue {
         if (isFloat) {
             r = ctx->prog.addCall(IRType::Int64,
                 reinterpret_cast<uint64_t>(SQLRuntime::fsub),
-                {valueRef, other.valueRef});
+                {asFloatBits(), other.asFloatBits()});
         } else {
             r = ctx->emitBinary(Opcode::Sub, IRType::Int64, valueRef, other.valueRef);
         }
@@ -119,7 +133,7 @@ struct SQLValue {
         if (isFloat) {
             r = ctx->prog.addCall(IRType::Int64,
                 reinterpret_cast<uint64_t>(SQLRuntime::fmul),
-                {valueRef, other.valueRef});
+                {asFloatBits(), other.asFloatBits()});
         } else {
             r = ctx->emitBinary(Opcode::Mul, IRType::Int64, valueRef, other.valueRef);
         }
@@ -133,7 +147,7 @@ struct SQLValue {
         if (isFloat) {
             r = ctx->prog.addCall(IRType::Int64,
                 reinterpret_cast<uint64_t>(SQLRuntime::fdiv),
-                {valueRef, other.valueRef});
+                {asFloatBits(), other.asFloatBits()});
         } else {
             r = ctx->prog.addCall(IRType::Int64,
                 reinterpret_cast<uint64_t>(SQLRuntime::idiv),
@@ -171,7 +185,7 @@ struct SQLValue {
         if (isFloat) {
             r = ctx->prog.addCall(IRType::Int64,
                 reinterpret_cast<uint64_t>(SQLRuntime::feq),
-                {valueRef, other.valueRef});
+                {asFloatBits(), other.asFloatBits()});
         } else {
             r = ctx->emitBinary(Opcode::CmpEq, IRType::Bool, valueRef, other.valueRef);
         }
@@ -184,7 +198,7 @@ struct SQLValue {
         if (isFloat) {
             r = ctx->prog.addCall(IRType::Int64,
                 reinterpret_cast<uint64_t>(SQLRuntime::fne),
-                {valueRef, other.valueRef});
+                {asFloatBits(), other.asFloatBits()});
         } else {
             r = ctx->emitBinary(Opcode::CmpNe, IRType::Bool, valueRef, other.valueRef);
         }
@@ -197,7 +211,7 @@ struct SQLValue {
         if (isFloat) {
             r = ctx->prog.addCall(IRType::Int64,
                 reinterpret_cast<uint64_t>(SQLRuntime::flt),
-                {valueRef, other.valueRef});
+                {asFloatBits(), other.asFloatBits()});
         } else {
             r = ctx->emitBinary(Opcode::CmpLt, IRType::Bool, valueRef, other.valueRef);
         }
@@ -210,7 +224,7 @@ struct SQLValue {
         if (isFloat) {
             r = ctx->prog.addCall(IRType::Int64,
                 reinterpret_cast<uint64_t>(SQLRuntime::fgt),
-                {valueRef, other.valueRef});
+                {asFloatBits(), other.asFloatBits()});
         } else {
             r = ctx->emitBinary(Opcode::CmpGt, IRType::Bool, valueRef, other.valueRef);
         }
@@ -223,7 +237,7 @@ struct SQLValue {
         if (isFloat) {
             r = ctx->prog.addCall(IRType::Int64,
                 reinterpret_cast<uint64_t>(SQLRuntime::fle),
-                {valueRef, other.valueRef});
+                {asFloatBits(), other.asFloatBits()});
         } else {
             r = ctx->emitBinary(Opcode::CmpLe, IRType::Bool, valueRef, other.valueRef);
         }
@@ -236,7 +250,7 @@ struct SQLValue {
         if (isFloat) {
             r = ctx->prog.addCall(IRType::Int64,
                 reinterpret_cast<uint64_t>(SQLRuntime::fge),
-                {valueRef, other.valueRef});
+                {asFloatBits(), other.asFloatBits()});
         } else {
             r = ctx->emitBinary(Opcode::CmpGe, IRType::Bool, valueRef, other.valueRef);
         }

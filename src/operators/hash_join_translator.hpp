@@ -12,24 +12,33 @@
 
 #include "operator_base.hpp"
 #include <unordered_map>
-#include <list>
+
 
 // Runtime hash table entry (precompiled, called via proxy)
 struct HTEntry {
-    std::vector<int64_t> keyData;
-    std::vector<int64_t> payloadData;
+    static constexpr int MAX_KEY     = 8;
+    static constexpr int MAX_PAYLOAD = 16;
+    int64_t keyData[MAX_KEY]         = {};
+    int64_t payloadData[MAX_PAYLOAD] = {};
 };
 
 // Runtime hash table (the "proxy object" in the paper)
 // Generated code calls into this precompiled structure
 struct RuntimeHashTable {
-    static constexpr size_t NUM_BUCKETS = 1024;
-    std::vector<std::list<HTEntry>> buckets;
+    // 1M buckets — collision chains avoid quadratic probing degradation on SF1
+    static constexpr size_t NUM_BUCKETS = (1u << 20);
+    // Flat entry pool + index chains — avoids per-entry heap allocation
+    std::vector<HTEntry>  entries;
+    std::vector<int32_t>  heads;   // per-bucket head index into entries (-1 = empty)
+    std::vector<int32_t>  nexts;   // parallel to entries: next in chain (-1 = end)
     std::vector<HTEntry*> matchBuffer;
     int numKeyFields    = 0;
     int numPayloadFields = 0;
 
-    RuntimeHashTable() : buckets(NUM_BUCKETS) {}
+    RuntimeHashTable() : heads(NUM_BUCKETS, -1) {
+        entries.reserve(1 << 16);
+        nexts.reserve(1 << 16);
+    }
 
     // Called from generated code (via Call IR instruction)
     static void insert(RuntimeHashTable* ht, uint64_t hash,
@@ -78,4 +87,8 @@ public:
 private:
     void consumeBuildSide(ConsumerScope& scope);
     void consumeProbeSide(ConsumerScope& scope);
+
+    std::vector<int64_t> buildKeyBuf_;
+    std::vector<int64_t> buildPayBuf_;
+    std::vector<int64_t> probeBuf_;
 };

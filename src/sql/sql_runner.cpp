@@ -48,32 +48,34 @@ struct PrintTranslator : OperatorTranslator {
         IRProgram& prog = ctx->program;
 
         int nCols = (int)outputIUs.size();
-        if (nCols > 8)
-            throw std::runtime_error("SELECT list too wide (max 8 columns)");
+        if (nCols > 16)
+            throw std::runtime_error("SELECT list too wide (max 16 columns)");
 
-        // Embed 'this' as a constant pointer so the trampoline can append rows.
         IRValueRef selfPtr  = prog.addConstInt(
             reinterpret_cast<int64_t>(this), IRType::Ptr);
         IRValueRef nColsRef = prog.addConstInt(nCols, IRType::Int64);
 
-        // Collect IRValueRefs for each output column.
         std::vector<IRValueRef> callArgs = {selfPtr, nColsRef};
         for (IU* iu : outputIUs)
             callArgs.push_back(scope.get(iu).valueRef);
-        // Pad to exactly 8 value slots (trampoline has fixed arity).
-        while ((int)callArgs.size() < 2 + 8)
+        // Pad to exactly 16 value slots (trampoline has fixed arity).
+        while ((int)callArgs.size() < 2 + 16)
             callArgs.push_back(prog.addConstInt(0, IRType::Int64));
 
-        // Fixed-arity trampoline: appends a result row to this->rows.
         using TrampolineFn = void(*)(PrintTranslator*, int64_t,
+                                     int64_t, int64_t, int64_t, int64_t,
+                                     int64_t, int64_t, int64_t, int64_t,
                                      int64_t, int64_t, int64_t, int64_t,
                                      int64_t, int64_t, int64_t, int64_t);
 
         static TrampolineFn trampoline =
             [](PrintTranslator* self, int64_t nCols,
-               int64_t v0, int64_t v1, int64_t v2, int64_t v3,
-               int64_t v4, int64_t v5, int64_t v6, int64_t v7) {
-                int64_t vals[] = {v0, v1, v2, v3, v4, v5, v6, v7};
+               int64_t v0,  int64_t v1,  int64_t v2,  int64_t v3,
+               int64_t v4,  int64_t v5,  int64_t v6,  int64_t v7,
+               int64_t v8,  int64_t v9,  int64_t v10, int64_t v11,
+               int64_t v12, int64_t v13, int64_t v14, int64_t v15) {
+                int64_t vals[] = {v0,  v1,  v2,  v3,  v4,  v5,  v6,  v7,
+                                  v8,  v9,  v10, v11, v12, v13, v14, v15};
                 self->rows.emplace_back(vals, vals + nCols);
             };
 
@@ -232,6 +234,8 @@ QueryResult runQuery(const std::string& sql,
         backend.release(fn);
         QueryResult qr;
         qr.columnNames = plan.columnNames;
+        for (const IU* iu : plan.outputIUs)
+            qr.columnTypes.push_back(iu->type);
         cleanupPlan();
         return qr;
     }
@@ -246,6 +250,8 @@ QueryResult runQuery(const std::string& sql,
     QueryResult qr;
     qr.columnNames = plan.columnNames;
     qr.rows        = std::move(printer.rows);
+    for (const IU* iu : plan.outputIUs)
+        qr.columnTypes.push_back(iu->type);
 
     // Apply DISTINCT (sort + unique)
     if (plan.distinct) {

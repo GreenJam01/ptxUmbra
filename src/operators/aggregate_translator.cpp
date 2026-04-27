@@ -87,20 +87,24 @@ int64_t RuntimeAggTable::finalizeAcc(const Entry& e, int specIdx) const {
     if (spec.kind == AggKind::Avg) {
         int64_t count = e.accs[slot + 1];
         if (count == 0) return 0;
-        if (spec.isFloat)
-            return SQLRuntime::fdiv(e.accs[slot], count);
-        return e.accs[slot] / count;
+        if (spec.isFloat) {
+            // Input was Double: sum is float bits → fdiv
+            double dCount = static_cast<double>(count);
+            int64_t countBits;
+            std::memcpy(&countBits, &dCount, sizeof(countBits));
+            return SQLRuntime::fdiv(e.accs[slot], countBits);
+        }
+        // Input was Integer: sum is integer → convert to double at finalize
+        double d = static_cast<double>(e.accs[slot]) / static_cast<double>(count);
+        int64_t bits;
+        std::memcpy(&bits, &d, sizeof(bits));
+        return bits;
     }
     return e.accs[slot];
 }
 
 void RuntimeAggTable::upsert(RuntimeAggTable* tbl, uint64_t hash,
-                              int64_t k0, int64_t k1, int64_t k2, int64_t k3,
-                              int64_t a0, int64_t a1, int64_t a2, int64_t a3) {
-    int64_t keys[4] = {k0, k1, k2, k3};
-    int64_t args[4] = {a0, a1, a2, a3};
-
-    // Look for existing group
+                              const int64_t* keys, const int64_t* aggArgs) {
     auto& bucket = tbl->index[hash];
     for (size_t entryIdx : bucket) {
         Entry& e = tbl->entries[entryIdx];
@@ -108,29 +112,27 @@ void RuntimeAggTable::upsert(RuntimeAggTable* tbl, uint64_t hash,
         for (int i = 0; i < tbl->numKeys && match; ++i)
             if (e.keys[i] != keys[i]) match = false;
         if (match) {
-            // Update accumulators
             int argIdx = 0;
             for (int ai = 0; ai < (int)tbl->accSpecs.size(); ++ai) {
                 int64_t v = (tbl->accSpecs[ai].kind == AggKind::CountStar) ? 0
-                                                                             : args[argIdx++];
+                                                                             : aggArgs[argIdx++];
                 tbl->updateAcc(e, ai, v);
             }
             return;
         }
     }
-
-    // New group
     tbl->entries.emplace_back();
     size_t newIdx = tbl->entries.size() - 1;
     Entry& ne = tbl->entries[newIdx];
+    ne.keys.resize(tbl->numKeys);
+    ne.accs.resize(tbl->numAccs, 0);
     for (int i = 0; i < tbl->numKeys; ++i) ne.keys[i] = keys[i];
     for (int ai = 0; ai < (int)tbl->accSpecs.size(); ++ai)
         tbl->initAcc(ne, ai);
-
     int argIdx = 0;
     for (int ai = 0; ai < (int)tbl->accSpecs.size(); ++ai) {
         int64_t v = (tbl->accSpecs[ai].kind == AggKind::CountStar) ? 0
-                                                                     : args[argIdx++];
+                                                                     : aggArgs[argIdx++];
         tbl->updateAcc(ne, ai, v);
     }
     bucket.push_back(newIdx);
@@ -152,8 +154,11 @@ int64_t RuntimeAggTable::getAgg(RuntimeAggTable* tbl, int64_t idx, int64_t aggSp
 void RuntimeAggTable::seedEmptyGroup() {
     if (!entries.empty()) return;
     entries.emplace_back();
+    Entry& e = entries[0];
+    e.keys.resize(numKeys, 0);
+    e.accs.resize(numAccs, 0);
     for (int ai = 0; ai < (int)accSpecs.size(); ++ai)
-        initAcc(entries[0], ai);
+        initAcc(e, ai);
     index[0].push_back(0);
 }
 
@@ -184,6 +189,13 @@ AggregateTranslator::AggregateTranslator(CompilationContext& ctx,
         slotCounter += (spec.kind == AggKind::Avg) ? 2 : 1;
     }
     aggTable->numAccs = slotCounter;
+
+    // Initialize translation-time buffers
+    keyBuf_.resize(groupSpecs.empty() ? 1 : groupSpecs.size(), 0);
+    int nonCountArgs = 0;
+    for (const AggSpec& spec : aggSpecs)
+        if (spec.kind != AggKind::CountStar) ++nonCountArgs;
+    accBuf_.resize(nonCountArgs == 0 ? 1 : nonCountArgs, 0);
 
     // Output IUs = group key IUs + agg output IUs
     for (const GroupSpec& g : groupSpecs) outputIUs.push_back(g.outputIU);
@@ -222,7 +234,6 @@ void AggregateTranslator::consumeChild(ConsumerScope& scope) {
 
     IRValueRef tblPtr = prog.addConstInt(
         reinterpret_cast<int64_t>(aggTable), IRType::Ptr);
-    IRValueRef zero = prog.addConstInt(0, IRType::Int64);
 
     // Evaluate group key expressions
     std::vector<SQLValue> keyVals;
@@ -246,23 +257,33 @@ void AggregateTranslator::consumeChild(ConsumerScope& scope) {
         aggArgs.push_back(as.argEval(scope));
     }
 
-    // Build call args: (tbl, hash, k0..k3, a0..a3) — fixed arity
-    std::vector<IRValueRef> callArgs = {tblPtr, hashRef};
-    for (const SQLValue& kv : keyVals) callArgs.push_back(kv.valueRef);
-    while ((int)callArgs.size() < 2 + 4) callArgs.push_back(zero);
-    for (const SQLValue& av : aggArgs) callArgs.push_back(av.valueRef);
-    while ((int)callArgs.size() < 2 + 4 + 4) callArgs.push_back(zero);
+    // Store keys into keyBuf_ using IR Store instructions
+    for (size_t i = 0; i < keyVals.size(); ++i) {
+        IRValueRef addr = prog.addConstInt(
+            reinterpret_cast<int64_t>(&keyBuf_[i]), IRType::Ptr);
+        prog.addStore(addr, keyVals[i].valueRef);
+    }
+    // Store agg args into accBuf_
+    for (size_t i = 0; i < aggArgs.size(); ++i) {
+        IRValueRef addr = prog.addConstInt(
+            reinterpret_cast<int64_t>(&accBuf_[i]), IRType::Ptr);
+        prog.addStore(addr, aggArgs[i].valueRef);
+    }
 
-    using UpsertFn = void(*)(RuntimeAggTable*, uint64_t,
-                              int64_t, int64_t, int64_t, int64_t,
-                              int64_t, int64_t, int64_t, int64_t);
+    // Call upsert with buffer pointers
+    IRValueRef keyBufPtr = prog.addConstInt(
+        reinterpret_cast<int64_t>(keyBuf_.data()), IRType::Ptr);
+    IRValueRef accBufPtr = prog.addConstInt(
+        reinterpret_cast<int64_t>(accBuf_.data()), IRType::Ptr);
+
+    using UpsertFn = void(*)(RuntimeAggTable*, uint64_t, const int64_t*, const int64_t*);
     static UpsertFn upsertFn = [](RuntimeAggTable* tbl, uint64_t hash,
-                                   int64_t k0, int64_t k1, int64_t k2, int64_t k3,
-                                   int64_t a0, int64_t a1, int64_t a2, int64_t a3) {
-        RuntimeAggTable::upsert(tbl, hash, k0, k1, k2, k3, a0, a1, a2, a3);
+                                   const int64_t* keys, const int64_t* args) {
+        RuntimeAggTable::upsert(tbl, hash, keys, args);
     };
 
-    prog.addCall(IRType::Void, reinterpret_cast<uint64_t>(upsertFn), callArgs);
+    prog.addCall(IRType::Void, reinterpret_cast<uint64_t>(upsertFn),
+                 {tblPtr, hashRef, keyBufPtr, accBufPtr});
 }
 
 void AggregateTranslator::emitOutput() {

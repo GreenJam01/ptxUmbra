@@ -121,6 +121,39 @@ static inline bool tryParseDouble(const std::string& s, double& out) {
     try { out = std::stod(s); return true; } catch (...) { return false; }
 }
 
+// Check if string matches date format YYYY-MM-DD
+static inline bool isDateStr(const std::string& s) {
+    if (s.size() != 10) return false;
+    for (int i : {0, 1, 2, 3, 5, 6, 8, 9})
+        if (!std::isdigit((unsigned char)s[i])) return false;
+    return s[4] == '-' && s[7] == '-';
+}
+
+// Convert "YYYY-MM-DD" → YYYYMMDD integer
+static inline int64_t parseDateInt(const std::string& s) {
+    int y = std::stoi(s.substr(0, 4));
+    int m = std::stoi(s.substr(5, 2));
+    int d = std::stoi(s.substr(8, 2));
+    return y * 10000 + m * 100 + d;
+}
+
+// Split a pipe-delimited line, stripping the trailing empty field from trailing '|'
+static inline std::vector<std::string> pipeSplitLine(const std::string& line) {
+    std::vector<std::string> fields;
+    std::string cur;
+    for (char c : line) {
+        if (c == '|') {
+            fields.push_back(cur);
+            cur.clear();
+        } else {
+            cur += c;
+        }
+    }
+    // Don't push the trailing empty field after final '|'
+    if (!cur.empty()) fields.push_back(cur);
+    return fields;
+}
+
 // Load a CSV file. The first row must be a header.
 // tableName: the SQL table name to use.
 // Returns a CSVTable with the loaded data.
@@ -209,6 +242,101 @@ inline CSVTable loadCSV(const std::string& path, const std::string& tableName) {
         for (size_t c = 0; c < numCols; ++c) {
             const std::string& cell = rawRows[row][c];
             if (result.isStringCol[c]) {
+                tbl.columns[c][row] = cell.empty() ? 0 : result.strings.intern(cell);
+            } else if (tbl.columnTypes[c] == SQLType::Double) {
+                double d = 0.0;
+                tryParseDouble(cell, d);
+                int64_t bits;
+                std::memcpy(&bits, &d, sizeof(bits));
+                tbl.columns[c][row] = bits;
+            } else {
+                int64_t v = 0;
+                tryParseInt(cell, v);
+                tbl.columns[c][row] = v;
+            }
+        }
+    }
+
+    return result;
+}
+
+// Load a TPC-H .tbl file (pipe-delimited, no header, trailing '|' on each line).
+// colNames: explicit column names for the schema.
+// Dates (YYYY-MM-DD) are converted to integer YYYYMMDD.
+inline CSVTable loadTBL(const std::string& path, const std::string& tableName,
+                         const std::vector<std::string>& colNames) {
+    std::ifstream file(path);
+    if (!file.is_open())
+        throw std::runtime_error("Cannot open TBL file: " + path);
+
+    CSVTable result;
+    InMemoryTable& tbl = result.table;
+    tbl.name    = tableName;
+    tbl.numRows = 0;
+
+    size_t numCols = colNames.size();
+    tbl.columnNames = colNames;
+    tbl.columns.resize(numCols);
+    result.isStringCol.resize(numCols, false);
+
+    std::vector<std::vector<std::string>> rawRows;
+    rawRows.reserve(65536);
+
+    std::vector<bool> sawNonInt(numCols, false);
+    std::vector<bool> sawDecimal(numCols, false);
+    std::vector<bool> sawDate(numCols, false);
+
+    std::string line;
+    size_t typeCheckRows = 0;
+
+    while (std::getline(file, line)) {
+        if (line.empty() || line == "\r") continue;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        auto fields = pipeSplitLine(line);
+        fields.resize(numCols);
+        rawRows.push_back(std::move(fields));
+
+        if (typeCheckRows < 200) {
+            for (size_t c = 0; c < numCols; ++c) {
+                const std::string& cell = rawRows.back()[c];
+                if (cell.empty()) continue;
+                double ddummy; int64_t dummy;
+                if (isDateStr(cell)) {
+                    sawDate[c] = true;
+                } else if (tryParseDouble(cell, ddummy)) {
+                    sawDecimal[c] = true;
+                } else if (!tryParseInt(cell, dummy)) {
+                    sawNonInt[c] = true;
+                }
+            }
+            ++typeCheckRows;
+        }
+    }
+
+    for (size_t c = 0; c < numCols; ++c) {
+        if (sawDate[c]) {
+            result.isStringCol[c] = false;
+            tbl.columnTypes.push_back(SQLType::Integer);
+        } else if (sawNonInt[c]) {
+            result.isStringCol[c] = true;
+            tbl.columnTypes.push_back(SQLType::Varchar);
+        } else if (sawDecimal[c]) {
+            tbl.columnTypes.push_back(SQLType::Double);
+        } else {
+            tbl.columnTypes.push_back(SQLType::Integer);
+        }
+    }
+
+    tbl.numRows = rawRows.size();
+    for (size_t c = 0; c < numCols; ++c)
+        tbl.columns[c].resize(tbl.numRows, 0);
+
+    for (size_t row = 0; row < rawRows.size(); ++row) {
+        for (size_t c = 0; c < numCols; ++c) {
+            const std::string& cell = rawRows[row][c];
+            if (sawDate[c]) {
+                tbl.columns[c][row] = isDateStr(cell) ? parseDateInt(cell) : 0;
+            } else if (result.isStringCol[c]) {
                 tbl.columns[c][row] = cell.empty() ? 0 : result.strings.intern(cell);
             } else if (tbl.columnTypes[c] == SQLType::Double) {
                 double d = 0.0;

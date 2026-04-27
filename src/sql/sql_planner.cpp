@@ -5,12 +5,39 @@
 #include <algorithm>
 #include <map>
 #include <cstring>
+#include <unordered_set>
 
 // ─── FNV-1a (must match csv_loader.hpp) ─────────────────────────────────────
 static uint64_t plannerFnv1a(const std::string& s) {
     uint64_t h = 14695981039346656037ULL;
     for (unsigned char c : s) { h ^= c; h *= 1099511628211ULL; }
     return h;
+}
+
+// Recursively serialize an expression to a canonical string key.
+static std::string exprStructKey(const Expr* e) {
+    if (!e) return "null";
+    switch (e->kind) {
+    case ExprKind::ColumnRef:
+        return e->colRef.tableAlias + "." + e->colRef.colName;
+    case ExprKind::IntLiteral:
+        return "i:" + std::to_string(e->intVal);
+    case ExprKind::FloatLiteral:
+        return "f:" + std::to_string(e->floatVal);
+    case ExprKind::StrLiteral:
+        return "s:" + e->strVal;
+    case ExprKind::BinOp: {
+        static const char* opStr[] = {
+            "=","<>","<",">","<=",">=","+","-","*","/","%","AND","OR"
+        };
+        int idx = static_cast<int>(e->binOp->op);
+        return "(" + exprStructKey(e->binOp->left.get()) + ")"
+             + opStr[idx]
+             + "(" + exprStructKey(e->binOp->right.get()) + ")";
+    }
+    default:
+        return "?";
+    }
 }
 
 // Structural key for an AggFuncExpr (used to deduplicate across SELECT+HAVING)
@@ -24,13 +51,8 @@ static std::string aggFuncKey(const AggFuncExpr* af) {
     case AggFuncKind::Max:       k = "max:"; break;
     case AggFuncKind::Avg:       k = "avg:"; break;
     }
-    if (af->arg) {
-        const Expr* a = af->arg.get();
-        if (a->kind == ExprKind::ColumnRef)
-            k += a->colRef.tableAlias + "." + a->colRef.colName;
-        else
-            k += "?";
-    }
+    if (af->arg)
+        k += exprStructKey(af->arg.get());
     return k;
 }
 
@@ -302,16 +324,13 @@ PlanResult QueryPlanner::plan(const SelectStmt& stmt) {
         flattenAnd(stmt.whereExpr.get(), conjuncts);
 
         for (const Expr* c : conjuncts) {
-            auto aliasSet = conjunctAliases(c);
-
-            if (aliasSet.size() == 1) {
-                filterConjuncts[aliasSet[0]].push_back(c);
-            } else if (aliasSet.size() == 2 &&
-                       c->kind == ExprKind::BinOp &&
-                       c->binOp->op == BinOpKind::Eq &&
-                       c->binOp->left->kind  == ExprKind::ColumnRef &&
-                       c->binOp->right->kind == ExprKind::ColumnRef) {
-                // Join key: Eq(col1, col2) referencing 2 different tables
+            // First check: is this an equality between two column refs?
+            // If so, try to classify as a join key regardless of whether
+            // columns are qualified (c.col) or unqualified (col).
+            if (c->kind == ExprKind::BinOp &&
+                c->binOp->op == BinOpKind::Eq &&
+                c->binOp->left->kind  == ExprKind::ColumnRef &&
+                c->binOp->right->kind == ExprKind::ColumnRef) {
                 const ColumnRef& lcr = c->binOp->left->colRef;
                 const ColumnRef& rcr = c->binOp->right->colRef;
                 std::string la = lcr.tableAlias;
@@ -319,19 +338,57 @@ PlanResult QueryPlanner::plan(const SelectStmt& stmt) {
                 if (la.empty()) la = resolveAlias(lcr);
                 if (ra.empty()) ra = resolveAlias(rcr);
 
-                auto lpos = std::find(aliases.begin(), aliases.end(), la) - aliases.begin();
-                auto rpos = std::find(aliases.begin(), aliases.end(), ra) - aliases.begin();
+                if (la != ra) {
+                    // Equality between two different tables: it's a join key
+                    auto lpos = std::find(aliases.begin(), aliases.end(), la) - aliases.begin();
+                    auto rpos = std::find(aliases.begin(), aliases.end(), ra) - aliases.begin();
 
-                // Determine which side is build vs probe based on FROM order
-                JoinKey jk;
-                if (lpos <= rpos) {
-                    jk = {la, ra, scans[la]->getIU(lcr.colName), scans[ra]->getIU(rcr.colName)};
-                } else {
-                    jk = {ra, la, scans[ra]->getIU(rcr.colName), scans[la]->getIU(lcr.colName)};
+                    // Determine which side is build vs probe based on FROM order
+                    JoinKey jk;
+                    if (lpos <= rpos) {
+                        jk = {la, ra, scans[la]->getIU(lcr.colName), scans[ra]->getIU(rcr.colName)};
+                    } else {
+                        jk = {ra, la, scans[ra]->getIU(rcr.colName), scans[la]->getIU(lcr.colName)};
+                    }
+                    joinKeys.push_back(jk);
+                    continue;
                 }
-                joinKeys.push_back(jk);
+                // Same-table equality — falls through to single-alias filter below
+            }
+
+            // Non-join: classify by number of distinct aliases referenced
+            auto aliasSet = conjunctAliases(c);
+            if (aliasSet.size() == 1) {
+                filterConjuncts[aliasSet[0]].push_back(c);
+            } else if (aliasSet.empty()) {
+                // Unqualified column(s) — resolve and classify as per-table filter
+                // Collect table aliases for all column refs in this conjunct
+                std::vector<std::string> resolvedAliases;
+                std::function<void(const Expr*)> gatherAliases = [&](const Expr* e) {
+                    if (!e) return;
+                    if (e->kind == ExprKind::ColumnRef) {
+                        std::string a = e->colRef.tableAlias;
+                        if (a.empty()) { try { a = resolveAlias(e->colRef); } catch (...) {} }
+                        if (!a.empty()) {
+                            bool dup = false;
+                            for (auto& x : resolvedAliases) if (x == a) { dup = true; break; }
+                            if (!dup) resolvedAliases.push_back(a);
+                        }
+                    } else if (e->kind == ExprKind::BinOp) {
+                        gatherAliases(e->binOp->left.get());
+                        gatherAliases(e->binOp->right.get());
+                    } else if (e->kind == ExprKind::Between) {
+                        gatherAliases(e->between->value.get());
+                    }
+                };
+                gatherAliases(c);
+                if (resolvedAliases.size() == 1) {
+                    filterConjuncts[resolvedAliases[0]].push_back(c);
+                } else {
+                    postJoinFilters.push_back(c);
+                }
             } else {
-                // Constant predicate or multi-table non-key filter — treat as post-join filter
+                // Multi-table filter (not an equi-join) — post-join
                 postJoinFilters.push_back(c);
             }
         }
@@ -401,13 +458,13 @@ PlanResult QueryPlanner::plan(const SelectStmt& stmt) {
                 plans[aliases[0]], plans[newAlias], buildKeys, probeKeys);
         } else {
             // Further joins: build=new alias scan, probe=current join tree.
-            // Swap: build=newAlias, probe=planRoot.
-            // We need to find keys for this new alias.
+            // Only include join keys where the other side is already in the accumulated plan.
             IUSet bk2, pk2;
+            std::unordered_set<std::string> alreadyJoined(aliases.begin(), aliases.begin() + i);
             for (const JoinKey& jk : joinKeys) {
-                if (jk.buildAlias == newAlias) {
+                if (jk.buildAlias == newAlias && alreadyJoined.count(jk.probeAlias)) {
                     bk2.push_back(jk.buildIU); pk2.push_back(jk.probeIU);
-                } else if (jk.probeAlias == newAlias) {
+                } else if (jk.probeAlias == newAlias && alreadyJoined.count(jk.buildAlias)) {
                     bk2.push_back(jk.probeIU); pk2.push_back(jk.buildIU);
                 }
             }
@@ -443,11 +500,18 @@ PlanResult QueryPlanner::plan(const SelectStmt& stmt) {
     std::vector<IU*> groupKeyIUs;
 
     if (hasAgg) {
-        // Infer expression result type
-        auto inferExprType = [&](const Expr* ex) -> SQLType {
+        // Infer expression result type (recursive to handle BinaryOp)
+        std::function<SQLType(const Expr*)> inferExprType = [&](const Expr* ex) -> SQLType {
             if (ex->kind == ExprKind::ColumnRef) return resolveColumn(ex->colRef)->type;
             if (ex->kind == ExprKind::FloatLiteral) return SQLType::Double;
             if (ex->kind == ExprKind::StrLiteral)   return SQLType::Varchar;
+            if (ex->kind == ExprKind::IntLiteral)   return SQLType::Integer;
+            if (ex->kind == ExprKind::BinOp) {
+                SQLType lt = inferExprType(ex->binOp->left.get());
+                SQLType rt = inferExprType(ex->binOp->right.get());
+                if (lt == SQLType::Double || rt == SQLType::Double) return SQLType::Double;
+                return lt;
+            }
             return SQLType::Integer;
         };
 
@@ -517,7 +581,9 @@ PlanResult QueryPlanner::plan(const SelectStmt& stmt) {
                 break;
             case AggFuncKind::Avg:
                 kind = AggKind::Avg;
-                isFloat = true; outType = SQLType::Double;
+                outType = SQLType::Double;  // AVG result is always double
+                if (af->arg)
+                    isFloat = (inferExprType(af->arg.get()) == SQLType::Double);
                 break;
             }
 

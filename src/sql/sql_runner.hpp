@@ -13,6 +13,7 @@
 struct QueryResult {
     std::vector<std::string>           columnNames;
     std::vector<std::vector<int64_t>>  rows;
+    std::vector<SQLType>               columnTypes;
 };
 
 // ─── EXPLAIN verbosity flags ──────────────────────────────────────────────────
