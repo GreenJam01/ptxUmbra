@@ -32,6 +32,11 @@ enum class TokenKind {
     KW_MIN,
     KW_MAX,
     KW_EXISTS,
+    KW_CASE,
+    KW_WHEN,
+    KW_THEN,
+    KW_ELSE,
+    KW_END,
 
     // Identifiers and literals
     IDENT,       // table/column names

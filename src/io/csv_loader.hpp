@@ -57,6 +57,35 @@ struct CSVTable {
     StringDict     strings;       // per-table string dictionary
     // Which columns are string (non-numeric) type
     std::vector<bool> isStringCol;
+
+    CSVTable() = default;
+
+    // Custom copy/move constructors: table.strings is a raw pointer into
+    // strings.idToStr, so it must be re-pointed after any copy or move.
+    CSVTable(const CSVTable& o)
+        : table(o.table), strings(o.strings), isStringCol(o.isStringCol) {
+        table.strings = &strings.idToStr;
+    }
+    CSVTable(CSVTable&& o) noexcept
+        : table(std::move(o.table)), strings(std::move(o.strings)),
+          isStringCol(std::move(o.isStringCol)) {
+        table.strings = &strings.idToStr;
+    }
+    CSVTable& operator=(const CSVTable& o) {
+        if (this != &o) {
+            table = o.table; strings = o.strings; isStringCol = o.isStringCol;
+            table.strings = &strings.idToStr;
+        }
+        return *this;
+    }
+    CSVTable& operator=(CSVTable&& o) noexcept {
+        if (this != &o) {
+            table = std::move(o.table); strings = std::move(o.strings);
+            isStringCol = std::move(o.isStringCol);
+            table.strings = &strings.idToStr;
+        }
+        return *this;
+    }
 };
 
 // Trim whitespace from both ends
@@ -257,6 +286,8 @@ inline CSVTable loadCSV(const std::string& path, const std::string& tableName) {
         }
     }
 
+    // Wire the string dictionary so the planner can do LIKE matching at plan time
+    result.table.strings = &result.strings.idToStr;
     return result;
 }
 
@@ -352,6 +383,8 @@ inline CSVTable loadTBL(const std::string& path, const std::string& tableName,
         }
     }
 
+    // Wire the string dictionary for LIKE plan-time evaluation
+    result.table.strings = &result.strings.idToStr;
     return result;
 }
 

@@ -21,6 +21,8 @@ enum class ExprKind {
     Between,      // x BETWEEN lo AND hi
     InList,       // x IN (v1, v2, ...)
     Exists,       // EXISTS (SELECT ... FROM t WHERE ...) / NOT EXISTS (via UnaryOp NOT)
+    Case,         // CASE WHEN cond THEN result ... [ELSE default] END
+    Like,         // col LIKE 'pattern' / col NOT LIKE 'pattern'
 };
 
 enum class BinOpKind {
@@ -61,6 +63,23 @@ struct TableRef {
 struct ExistsExpr {
     std::vector<TableRef>  fromList;
     std::unique_ptr<Expr>  whereExpr;  // may be null
+};
+
+// ─── CASE WHEN ... THEN ... [ELSE ...] END ────────────────────────────────────
+struct CaseWhenEntry {
+    std::unique_ptr<Expr> cond;
+    std::unique_ptr<Expr> result;
+};
+struct CaseExpr {
+    std::vector<CaseWhenEntry> whenList;
+    std::unique_ptr<Expr>      elseExpr;  // may be null → NULL semantics (treated as 0)
+};
+
+// ─── LIKE / NOT LIKE expression ───────────────────────────────────────────────
+struct LikeExpr {
+    std::unique_ptr<Expr> value;   // the column/expression being matched
+    std::string           pattern; // raw SQL LIKE pattern string (not hashed)
+    bool                  negated = false;
 };
 
 struct BinOpExpr {
@@ -105,6 +124,8 @@ struct Expr {
     std::unique_ptr<BetweenExpr> between;
     std::unique_ptr<InListExpr>  inList;
     std::unique_ptr<ExistsExpr>  exists;
+    std::unique_ptr<CaseExpr>    caseExpr;
+    std::unique_ptr<LikeExpr>    likeExpr;
 };
 
 // ─── Order by item ────────────────────────────────────────────────────────────

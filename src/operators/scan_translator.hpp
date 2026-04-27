@@ -10,6 +10,7 @@
 
 #include "operator_base.hpp"
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 // A simple in-memory table: column-oriented storage of int64_t values
@@ -19,6 +20,8 @@ struct InMemoryTable {
     std::vector<std::string>   columnNames;
     std::vector<SQLType>        columnTypes;
     std::vector<std::vector<int64_t>> columns;  // columns[col][row]
+    // Per-table string dictionary: hash → original string (for LIKE evaluation at plan time)
+    const std::unordered_map<int64_t, std::string>* strings = nullptr;
 };
 
 class ScanTranslator : public OperatorTranslator {

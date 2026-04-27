@@ -224,13 +224,20 @@ private:
             return e;
         }
 
-        // LIKE (simplified: treat as equality)
+        // LIKE / NOT LIKE — proper pattern matching via ExprKind::Like
         if (at(TokenKind::KW_LIKE)) {
             consume();
-            auto rhs = parsePrimary();
-            auto eq = makeBinOp(BinOpKind::Eq, std::move(lhs), std::move(rhs));
-            if (notKeyword) return makeUnaryOp(UnaryOpKind::Not, std::move(eq));
-            return eq;
+            if (!at(TokenKind::STR_LIT))
+                throw std::runtime_error("Expected string literal after LIKE");
+            std::string pattern = peek().strVal;
+            consume();
+            auto e = std::make_unique<Expr>();
+            e->kind = ExprKind::Like;
+            e->likeExpr = std::make_unique<LikeExpr>();
+            e->likeExpr->value   = std::move(lhs);
+            e->likeExpr->pattern = std::move(pattern);
+            e->likeExpr->negated = notKeyword;
+            return e;
         }
 
         if (notKeyword) {
@@ -321,6 +328,52 @@ private:
             e->exists->whereExpr = std::move(inner.whereExpr);
             return e;
         }
+
+        // CASE WHEN cond THEN result ... [ELSE default] END
+        if (at(TokenKind::KW_CASE)) {
+            consume();
+            auto ce = std::make_unique<CaseExpr>();
+            // Support both searched CASE (CASE WHEN ...) and simple CASE (CASE expr WHEN val ...).
+            // Desugar simple CASE: CASE x WHEN v THEN r → CASE WHEN x=v THEN r.
+            // For simple CASE with multiple WHENs, we parse the base expression only once
+            // and clone the condition for each WHEN entry.
+            bool isSimple = !at(TokenKind::KW_WHEN);
+            std::unique_ptr<Expr> base;
+            if (isSimple)
+                base = parseOrExpr();
+            while (at(TokenKind::KW_WHEN)) {
+                consume();
+                CaseWhenEntry entry;
+                if (isSimple) {
+                    auto val = parseOrExpr();
+                    // Clone base by re-parsing if needed — instead make a ColumnRef copy manually.
+                    // Since base is consumed by move at first use, we parse base fresh each time.
+                    // Workaround: build Eq(copy_of_base, val). We keep base valid via raw copy.
+                    auto baseCopy = std::make_unique<Expr>();
+                    baseCopy->kind    = base->kind;
+                    baseCopy->colRef  = base->colRef;
+                    baseCopy->intVal  = base->intVal;
+                    baseCopy->strVal  = base->strVal;
+                    baseCopy->floatVal = base->floatVal;
+                    entry.cond = makeBinOp(BinOpKind::Eq, std::move(baseCopy), std::move(val));
+                } else {
+                    entry.cond = parseOrExpr();
+                }
+                expect(TokenKind::KW_THEN, "Expected THEN in CASE");
+                entry.result = parseOrExpr();
+                ce->whenList.push_back(std::move(entry));
+            }
+            if (at(TokenKind::KW_ELSE)) {
+                consume();
+                ce->elseExpr = parseOrExpr();
+            }
+            expect(TokenKind::KW_END, "Expected END in CASE");
+            auto e = std::make_unique<Expr>();
+            e->kind     = ExprKind::Case;
+            e->caseExpr = std::move(ce);
+            return e;
+        }
+
 
         // Aggregate functions
         if (at(TokenKind::KW_SUM) || at(TokenKind::KW_COUNT) ||

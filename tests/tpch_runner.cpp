@@ -7,10 +7,21 @@
 #include <vector>
 #include <memory>
 #include <cstring>
+#include <csignal>
+#include <cstdlib>
+#include <execinfo.h>
 
 #include "../src/io/csv_loader.hpp"
 #include "../src/sql/sql_runner.hpp"
 #include "../src/operators/scan_translator.hpp"
+
+static void sigsegvHandler(int) {
+    void* buf[32];
+    int n = backtrace(buf, 32);
+    fprintf(stderr, "\n*** SIGSEGV — backtrace (%d frames) ***\n", n);
+    backtrace_symbols_fd(buf, n, 2);
+    _exit(1);
+}
 
 // Global string dict for all tables
 static StringDict g_strings;
@@ -75,6 +86,8 @@ static void runTpchQuery(const std::string& name, const std::string& sql,
 }
 
 int main(int argc, char* argv[]) {
+    signal(SIGSEGV, sigsegvHandler);
+
     std::string dataDir = (argc > 1) ? argv[1] : "/home/schuele/sf1";
 
     std::cout << "TPC-H Query Runner\n";
@@ -213,7 +226,7 @@ where l_shipdate >= 19940101
 )", tables);
 
     std::cout << "=== Q7: Volume Shipping ===\n  SKIP: requires derived table subquery\n\n";
-    std::cout << "=== Q8: National Market Share ===\n  SKIP: requires CASE expression\n\n";
+    std::cout << "=== Q8: National Market Share ===\n  SKIP: requires derived table subquery\n\n";
     std::cout << "=== Q9: Product Type Profit Measure ===\n  SKIP: requires derived table subquery\n\n";
 
     // Q10
@@ -234,13 +247,59 @@ limit 20
 )", tables);
 
     std::cout << "=== Q11: Important Stock Identification ===\n  SKIP: requires subquery in HAVING\n\n";
-    std::cout << "=== Q12: Shipping Modes and Order Priority ===\n  SKIP: requires CASE expression\n\n";
+
+    // Q12: Shipping Modes and Order Priority
+    runTpchQuery("Q12: Shipping Modes and Order Priority", R"(
+select l_shipmode,
+       sum(case when o_orderpriority = '1-URGENT' or o_orderpriority = '2-HIGH' then 1 else 0 end) as high_line_count,
+       sum(case when o_orderpriority <> '1-URGENT' and o_orderpriority <> '2-HIGH' then 1 else 0 end) as low_line_count
+from orders, lineitem
+where o_orderkey = l_orderkey
+  and l_shipmode in ('MAIL', 'SHIP')
+  and l_commitdate < l_receiptdate
+  and l_shipdate < l_commitdate
+  and l_receiptdate >= 19940101
+  and l_receiptdate < 19950101
+group by l_shipmode
+order by l_shipmode
+)", tables);
+
     std::cout << "=== Q13: Customer Distribution ===\n  SKIP: requires LEFT JOIN + derived table\n\n";
-    std::cout << "=== Q14: Promotion Effect ===\n  SKIP: requires CASE expression\n\n";
+
+    // Q14 simplified (no CASE) - isolation test
+    runTpchQuery("Q14-simple: Sum without CASE", R"(
+select sum(l_extendedprice * (1 - l_discount)) as revenue
+from lineitem, part
+where l_partkey = p_partkey
+  and l_shipdate >= 19950901
+  and l_shipdate < 19951001
+)", tables);
+
+    // Q14: Promotion Effect
+    runTpchQuery("Q14: Promotion Effect", R"(
+select 100.00 * sum(case when p_type like 'PROMO%' then l_extendedprice * (1 - l_discount) else 0.0 end)
+       / sum(l_extendedprice * (1 - l_discount)) as promo_revenue
+from lineitem, part
+where l_partkey = p_partkey
+  and l_shipdate >= 19950901
+  and l_shipdate < 19951001
+)", tables);
+
     std::cout << "=== Q15: Top Supplier ===\n  SKIP: requires CREATE VIEW\n\n";
     std::cout << "=== Q16: Parts/Supplier Relationship ===\n  SKIP: requires NOT IN subquery\n\n";
     std::cout << "=== Q17: Small-Quantity-Order Revenue ===\n  SKIP: requires correlated subquery\n\n";
-    std::cout << "=== Q18: Large Volume Customer ===\n  SKIP: requires IN subquery\n\n";
+
+    // Q18: Large Volume Customer (rewritten: move the IN subquery condition to outer HAVING)
+    runTpchQuery("Q18: Large Volume Customer", R"(
+select c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice, sum(l_quantity)
+from customer, orders, lineitem
+where c_custkey = o_custkey
+  and o_orderkey = l_orderkey
+group by c_name, c_custkey, o_orderkey, o_orderdate, o_totalprice
+having sum(l_quantity) > 300
+order by o_totalprice desc, o_orderdate
+)", tables);
+
 
     // Q19
     runTpchQuery("Q19: Discounted Revenue", R"(

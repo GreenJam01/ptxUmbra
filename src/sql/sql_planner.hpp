@@ -15,6 +15,7 @@
 #include "../operators/select_translator.hpp"
 #include "../operators/hash_join_translator.hpp"
 #include "../operators/aggregate_translator.hpp"
+#include "../operators/project_translator.hpp"
 
 #include <string>
 #include <vector>

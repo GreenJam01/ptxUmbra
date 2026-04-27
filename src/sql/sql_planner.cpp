@@ -35,6 +35,17 @@ static std::string exprStructKey(const Expr* e) {
              + opStr[idx]
              + "(" + exprStructKey(e->binOp->right.get()) + ")";
     }
+    case ExprKind::Case: {
+        std::string s = "case(";
+        for (auto& w : e->caseExpr->whenList)
+            s += "when(" + exprStructKey(w.cond.get()) + ")then("
+               + exprStructKey(w.result.get()) + ")";
+        s += "else(" + exprStructKey(e->caseExpr->elseExpr.get()) + "))";
+        return s;
+    }
+    case ExprKind::Like:
+        return "like(" + exprStructKey(e->likeExpr->value.get()) + ","
+               + e->likeExpr->pattern + ")";
     default:
         return "?";
     }
@@ -85,6 +96,16 @@ void QueryPlanner::collectAggFuncs(const Expr* e,
     case ExprKind::Exists:
         // Subquery aggregates are irrelevant to the outer query's aggregation.
         return;
+    case ExprKind::Case:
+        for (auto& w : e->caseExpr->whenList) {
+            collectAggFuncs(w.cond.get(),   out);
+            collectAggFuncs(w.result.get(), out);
+        }
+        collectAggFuncs(e->caseExpr->elseExpr.get(), out);
+        return;
+    case ExprKind::Like:
+        collectAggFuncs(e->likeExpr->value.get(), out);
+        return;
     default:
         return;
     }
@@ -123,6 +144,16 @@ void QueryPlanner::collectAliases(const Expr* e, std::vector<std::string>& out) 
         break;
     case ExprKind::Exists:
         // Don't traverse into the subquery — inner aliases are not outer aliases.
+        break;
+    case ExprKind::Case:
+        for (auto& w : e->caseExpr->whenList) {
+            collectAliases(w.cond.get(),   out);
+            collectAliases(w.result.get(), out);
+        }
+        collectAliases(e->caseExpr->elseExpr.get(), out);
+        break;
+    case ExprKind::Like:
+        collectAliases(e->likeExpr->value.get(), out);
         break;
     default:
         break;
@@ -180,6 +211,31 @@ IU* QueryPlanner::resolveColumn(const ColumnRef& ref) const {
     if (it == scans.end())
         throw std::runtime_error("Unknown table alias: " + alias);
     return it->second->getIU(ref.colName);
+}
+
+
+// ─── likePatternMatch ────────────────────────────────────────────────────────
+// Recursive SQL LIKE pattern match: '%' matches any sequence, '_' matches one char.
+static bool likePatternMatch(const std::string& str, const std::string& pat,
+                             size_t si = 0, size_t pi = 0) {
+    while (pi < pat.size() && si < str.size()) {
+        if (pat[pi] == '%') {
+            // Skip consecutive '%'
+            while (pi < pat.size() && pat[pi] == '%') ++pi;
+            if (pi == pat.size()) return true;
+            for (size_t k = si; k <= str.size(); ++k)
+                if (likePatternMatch(str, pat, k, pi)) return true;
+            return false;
+        } else if (pat[pi] == '_') {
+            ++si; ++pi;
+        } else {
+            if (std::tolower((unsigned char)str[si]) != std::tolower((unsigned char)pat[pi]))
+                return false;
+            ++si; ++pi;
+        }
+    }
+    while (pi < pat.size() && pat[pi] == '%') ++pi;
+    return si == str.size() && pi == pat.size();
 }
 
 // ─── evalExpr ─────────────────────────────────────────────────────────────────
@@ -298,6 +354,124 @@ SQLValue QueryPlanner::evalExpr(const Expr* e, ConsumerScope& scope) {
     case ExprKind::Exists:
         throw std::runtime_error(
             "EXISTS expression reached evalExpr — should have been handled by semijoin planning");
+
+    case ExprKind::Like: {
+        // Plan-time: enumerate all strings matching the pattern from the source table's string dict.
+        // Emit an OR chain of hash equality checks (or a runtime setContains call if large).
+        const LikeExpr* le = e->likeExpr.get();
+        // Resolve the source column's alias → InMemoryTable to access string dict
+        std::string alias = le->value->kind == ExprKind::ColumnRef
+                            ? le->value->colRef.tableAlias : "";
+        if (alias.empty() && le->value->kind == ExprKind::ColumnRef)
+            alias = resolveAlias(le->value->colRef);
+        const InMemoryTable* srcTbl = nullptr;
+        if (!alias.empty()) {
+            auto it = aliasTables.find(alias);
+            if (it != aliasTables.end()) srcTbl = it->second;
+        }
+        // Collect matching hashes from the string dictionary
+        std::vector<int64_t> matchHashes;
+        if (srcTbl && srcTbl->strings) {
+            for (auto& [hash, str] : *srcTbl->strings) {
+                if (likePatternMatch(str, le->pattern))
+                    matchHashes.push_back(static_cast<int64_t>(hash));
+            }
+        }
+        SQLValue colVal = evalExpr(le->value.get(), scope);
+        if (matchHashes.empty()) {
+            // No matches → constant false (or true if negated)
+            IRValueRef r = ctx.codegen.emitConstBool(le->negated);
+            return {r, NullRef, SQLType::Bool, &ctx.codegen};
+        }
+        // Emit OR chain: colVal == h0 || colVal == h1 || ...
+        auto emitHash = [&](int64_t h) {
+            SQLValue hv = makeIntSQLValue(ctx.codegen, h);
+            return colVal.eq(hv).valueRef;
+        };
+        IRValueRef acc = emitHash(matchHashes[0]);
+        for (size_t i = 1; i < matchHashes.size(); ++i)
+            acc = ctx.codegen.emitBinary(Opcode::LOr, IRType::Bool, acc, emitHash(matchHashes[i]));
+        if (le->negated)
+            acc = ctx.codegen.emitUnary(Opcode::LNot, IRType::Bool, acc);
+        return {acc, NullRef, SQLType::Bool, &ctx.codegen};
+    }
+
+    case ExprKind::Case: {
+        // CASE WHEN c0 THEN r0 WHEN c1 THEN r1 ... ELSE re END
+        // Determine target type: Double if any branch is Double, else Integer
+        const CaseExpr* ce = e->caseExpr.get();
+        // Infer result type from branches
+        std::function<SQLType(const Expr*)> inferBranchType = [&](const Expr* ex) -> SQLType {
+            if (!ex) return SQLType::Integer;
+            if (ex->kind == ExprKind::FloatLiteral) return SQLType::Double;
+            if (ex->kind == ExprKind::ColumnRef) return resolveColumn(ex->colRef)->type;
+            if (ex->kind == ExprKind::BinOp) {
+                SQLType lt = inferBranchType(ex->binOp->left.get());
+                SQLType rt = inferBranchType(ex->binOp->right.get());
+                return (lt == SQLType::Double || rt == SQLType::Double) ? SQLType::Double : lt;
+            }
+            return SQLType::Integer;
+        };
+        SQLType targetType = SQLType::Integer;
+        for (auto& w : ce->whenList)
+            if (inferBranchType(w.result.get()) == SQLType::Double) { targetType = SQLType::Double; break; }
+        if (targetType != SQLType::Double && ce->elseExpr &&
+            inferBranchType(ce->elseExpr.get()) == SQLType::Double)
+            targetType = SQLType::Double;
+
+        size_t n = ce->whenList.size();
+        // Pre-allocate blocks: check[0] = current, n then-blocks, n-1 extra check-blocks, 1 else, 1 merge
+        uint32_t mergeBlk = ctx.codegen.addBlock("case_merge");
+        uint32_t elseBlk  = ctx.codegen.addBlock("case_else");
+        std::vector<uint32_t> thenBlks(n), checkBlks(n);
+        checkBlks[0] = ctx.codegen.currentBlock();
+        for (size_t i = 0; i < n; ++i) {
+            thenBlks[i] = ctx.codegen.addBlock("case_then");
+            if (i + 1 < n) checkBlks[i + 1] = ctx.codegen.addBlock("case_check");
+        }
+
+        // Helper: coerce an SQLValue to match targetType bits
+        auto coerceBits = [&](SQLValue v) -> IRValueRef {
+            if (targetType == SQLType::Double && v.sqlType != SQLType::Double)
+                return v.asFloatBits();
+            return v.valueRef;
+        };
+
+        // PHI inputs: (value, from-block) pairs
+        std::vector<std::pair<IRValueRef, uint32_t>> phiInputs;
+
+        for (size_t i = 0; i < n; ++i) {
+            // Emit condition check in checkBlks[i]
+            ctx.codegen.setBlock(checkBlks[i]);
+            SQLValue cond = evalExpr(ce->whenList[i].cond.get(), scope);
+            IRValueRef condBool = cond.asBool().ref;
+            uint32_t nextBlk = (i + 1 < n) ? checkBlks[i + 1] : elseBlk;
+            ctx.codegen.prog.addCondBranch(condBool, thenBlks[i], nextBlk);
+
+            // Emit then-block
+            ctx.codegen.setBlock(thenBlks[i]);
+            SQLValue thenVal = evalExpr(ce->whenList[i].result.get(), scope);
+            phiInputs.push_back({coerceBits(thenVal), thenBlks[i]});
+            ctx.codegen.prog.addBranch(mergeBlk);
+        }
+
+        // Emit else-block
+        ctx.codegen.setBlock(elseBlk);
+        IRValueRef elseValRef;
+        if (ce->elseExpr) {
+            SQLValue ev = evalExpr(ce->elseExpr.get(), scope);
+            elseValRef = coerceBits(ev);
+        } else {
+            elseValRef = ctx.codegen.emitConstInt(0, IRType::Int64);
+        }
+        phiInputs.push_back({elseValRef, elseBlk});
+        ctx.codegen.prog.addBranch(mergeBlk);
+
+        // Emit merge block with PHI
+        ctx.codegen.setBlock(mergeBlk);
+        IRValueRef result = ctx.codegen.prog.addPhi(IRType::Int64, phiInputs);
+        return {result, NullRef, targetType, &ctx.codegen};
+    }
     }
     throw std::runtime_error("evalExpr: unhandled expression kind");
 }
@@ -665,6 +839,15 @@ PlanResult QueryPlanner::plan(const SelectStmt& stmt) {
                 if (lt == SQLType::Double || rt == SQLType::Double) return SQLType::Double;
                 return lt;
             }
+            if (ex->kind == ExprKind::Case) {
+                // Any Double branch promotes the whole CASE to Double
+                for (auto& w : ex->caseExpr->whenList)
+                    if (inferExprType(w.result.get()) == SQLType::Double) return SQLType::Double;
+                if (ex->caseExpr->elseExpr &&
+                    inferExprType(ex->caseExpr->elseExpr.get()) == SQLType::Double)
+                    return SQLType::Double;
+                return SQLType::Integer;
+            }
             return SQLType::Integer;
         };
 
@@ -777,7 +960,10 @@ PlanResult QueryPlanner::plan(const SelectStmt& stmt) {
     result.root = planRoot;
 
     if (hasAgg) {
-        // SELECT list must reference only GROUP BY keys or aggregate functions
+        // SELECT list: GROUP BY keys, aggregate functions, or arithmetic expressions over them.
+        // Composite expressions (e.g. 100 * sum(...) / sum(...)) are materialized via a
+        // ProjectTranslator inserted on top of planRoot.
+        std::vector<ProjectTranslator::Proj> projections;
         for (const SelectItem& item : stmt.selectList) {
             if (item.isStar)
                 throw std::runtime_error("SELECT * not supported with GROUP BY");
@@ -805,9 +991,19 @@ PlanResult QueryPlanner::plan(const SelectStmt& stmt) {
                     throw std::runtime_error(
                         "Column '" + e->colRef.colName + "' must appear in GROUP BY");
             } else {
-                throw std::runtime_error(
-                    "Only column refs and aggregates supported in SELECT with GROUP BY");
+                // Composite expression over aggregates: materialize via ProjectTranslator
+                std::string colName = item.alias.empty() ? exprStructKey(e) : item.alias;
+                IU* projIU = ctx.createIU(colName, SQLType::Double);
+                result.outputIUs.push_back(projIU);
+                result.columnNames.push_back(colName);
+                const Expr* exprPtr = e;
+                projections.push_back({projIU,
+                    [this, exprPtr](ConsumerScope& sc) { return evalExpr(exprPtr, sc); }});
             }
+        }
+        if (!projections.empty()) {
+            planRoot = new ProjectTranslator(ctx, planRoot, std::move(projections));
+            result.root = planRoot;
         }
     } else {
         for (const SelectItem& item : stmt.selectList) {
