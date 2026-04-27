@@ -27,4 +27,15 @@ public:
     bool has(const std::string& name) const {
         return tables.count(name) > 0;
     }
+
+    // Look up a string value by its hash across all registered table dictionaries.
+    // Used for ORDER BY on Varchar columns.
+    std::string lookupString(int64_t hash) const {
+        for (auto& [name, tbl] : tables) {
+            if (!tbl->strings) continue;
+            auto it = tbl->strings->find(hash);
+            if (it != tbl->strings->end()) return it->second;
+        }
+        return {};
+    }
 };

@@ -389,11 +389,18 @@ static QueryResult runQueryImpl(SelectStmt& stmt, SQLCatalog& catalog,
     // Apply ORDER BY.
     if (!plan.orderByIndices.empty()) {
         auto& ord = plan.orderByIndices;
+        auto& types = qr.columnTypes;
         std::stable_sort(qr.rows.begin(), qr.rows.end(),
-            [&ord](const std::vector<int64_t>& a, const std::vector<int64_t>& b) {
+            [&](const std::vector<int64_t>& a, const std::vector<int64_t>& b) {
                 for (auto [col, desc] : ord) {
-                    if (a[col] != b[col])
+                    if (a[col] == b[col]) continue;
+                    if ((size_t)col < types.size() && types[col] == SQLType::Varchar) {
+                        std::string sa = catalog.lookupString(a[col]);
+                        std::string sb = catalog.lookupString(b[col]);
+                        if (sa != sb) return desc ? (sa > sb) : (sa < sb);
+                    } else {
                         return desc ? (a[col] > b[col]) : (a[col] < b[col]);
+                    }
                 }
                 return false;
             });
