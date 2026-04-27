@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <unordered_set>
 #include <functional>
+#include <cstring>
 
 // ─── PrintTranslator ──────────────────────────────────────────────────────────
 // Root consumer operator. Emits a Call IR instruction to a trampoline that
@@ -93,6 +94,7 @@ struct PrintTranslator : OperatorTranslator {
 #include "../operators/select_translator.hpp"
 #include "../operators/hash_join_translator.hpp"
 #include "../operators/aggregate_translator.hpp"
+#include "../operators/project_translator.hpp"
 
 static void deleteOperatorTree(OperatorTranslator* op,
                                std::unordered_set<OperatorTranslator*>& seen) {
@@ -106,6 +108,8 @@ static void deleteOperatorTree(OperatorTranslator* op,
         deleteOperatorTree(hj->probeSideOp(), seen);
     } else if (auto* agg = dynamic_cast<AggregateTranslator*>(op)) {
         deleteOperatorTree(agg->childOp(), seen);
+    } else if (auto* proj = dynamic_cast<ProjectTranslator*>(op)) {
+        deleteOperatorTree(proj->childOp(), seen);
     }
 
     delete op;
@@ -134,33 +138,158 @@ static void printOperatorTree(OperatorTranslator* op, std::ostream& out,
             << agg->numGroupSpecs() << " group key(s)]\n";
         printOperatorTree(agg->childOp(), out,
                           childPrefix + "  └─ ", childPrefix + "     ");
+    } else if (auto* proj = dynamic_cast<ProjectTranslator*>(op)) {
+        out << prefix << "Project  [" << proj->projections.size() << " expr(s)]\n";
+        printOperatorTree(proj->childOp(), out,
+                          childPrefix + "  └─ ", childPrefix + "     ");
     } else {
         out << prefix << "Operator\n";
     }
 }
 
-// ─── runQuery ─────────────────────────────────────────────────────────────────
+// ─── Forward declarations ─────────────────────────────────────────────────────
+static QueryResult runQueryImpl(SelectStmt& stmt, SQLCatalog& catalog,
+                                const ExplainOptions* explain = nullptr,
+                                std::ostream* out = nullptr);
+static void resolveDerivedTables(SelectStmt& stmt, SQLCatalog& catalog,
+                                 std::vector<std::unique_ptr<InMemoryTable>>& owned);
+static void resolveAllScalarSubqs(SelectStmt& stmt, SQLCatalog& catalog);
 
-QueryResult runQuery(const std::string& sql,
-                     const std::vector<const InMemoryTable*>& tables,
-                     const ExplainOptions* explain,
-                     std::ostream* out) {
+// ─── resolveDerivedTables ─────────────────────────────────────────────────────
+// Walk the FROM list. For each derived table (ref.subquery != null):
+//   1. Recursively resolve nested derived tables in the inner query.
+//   2. Execute the inner query.
+//   3. Materialise results as an InMemoryTable and register in catalog.
+static void resolveDerivedTables(SelectStmt& stmt, SQLCatalog& catalog,
+                                 std::vector<std::unique_ptr<InMemoryTable>>& owned) {
+    for (auto& ref : stmt.fromList) {
+        if (!ref.subquery) continue;
 
+        // Depth-first: resolve nested derived tables inside this subquery first.
+        resolveDerivedTables(*ref.subquery, catalog, owned);
+        resolveAllScalarSubqs(*ref.subquery, catalog);
+
+        QueryResult qr = runQueryImpl(*ref.subquery, catalog, nullptr, nullptr);
+
+        auto tbl = std::make_unique<InMemoryTable>();
+        tbl->name        = ref.tableName;
+        tbl->columnNames = qr.columnNames;
+        tbl->columnTypes = qr.columnTypes;
+        tbl->numRows     = qr.rows.size();
+        tbl->strings     = nullptr;  // derived table values are pre-hashed
+
+        size_t nc = qr.columnNames.size();
+        tbl->columns.resize(nc);
+        for (size_t c = 0; c < nc; ++c) {
+            tbl->columns[c].resize(qr.rows.size());
+            for (size_t r = 0; r < qr.rows.size(); ++r)
+                tbl->columns[c][r] = qr.rows[r][c];
+        }
+
+        catalog.registerTable(tbl.get());
+        owned.push_back(std::move(tbl));
+    }
+}
+
+// ─── resolveScalarSubqs ───────────────────────────────────────────────────────
+// Recursively walk an Expr tree and substitute any ScalarSubquery nodes with
+// the computed constant (FloatLiteral or IntLiteral).
+static std::unique_ptr<Expr> resolveScalarSubqs(std::unique_ptr<Expr> e,
+                                                 SQLCatalog& catalog);
+
+static void resolveExprInPlace(std::unique_ptr<Expr>& e, SQLCatalog& catalog) {
+    if (!e) return;
+    e = resolveScalarSubqs(std::move(e), catalog);
+}
+
+static std::unique_ptr<Expr> resolveScalarSubqs(std::unique_ptr<Expr> e,
+                                                 SQLCatalog& catalog) {
+    if (!e) return e;
+
+    if (e->kind == ExprKind::ScalarSubquery) {
+        // Execute the scalar subquery and replace with a constant.
+        QueryResult qr = runQueryImpl(*e->scalarSubq->stmt, catalog, nullptr, nullptr);
+        if (qr.rows.size() != 1 || qr.rows[0].size() != 1)
+            throw std::runtime_error(
+                "Scalar subquery must return exactly one row and one column");
+        int64_t val = qr.rows[0][0];
+        SQLType t = qr.columnTypes.empty() ? SQLType::Integer : qr.columnTypes[0];
+        if (t == SQLType::Double) {
+            double d;
+            std::memcpy(&d, &val, sizeof(d));
+            return makeFloatLit(d);
+        }
+        return makeIntLit(val);
+    }
+
+    // Recurse into sub-expressions.
+    switch (e->kind) {
+    case ExprKind::BinOp:
+        resolveExprInPlace(e->binOp->left,  catalog);
+        resolveExprInPlace(e->binOp->right, catalog);
+        break;
+    case ExprKind::UnaryOp:
+        resolveExprInPlace(e->unaryOp->arg, catalog);
+        break;
+    case ExprKind::AggFunc:
+        resolveExprInPlace(e->aggFunc->arg, catalog);
+        break;
+    case ExprKind::Between:
+        resolveExprInPlace(e->between->value, catalog);
+        resolveExprInPlace(e->between->lo,    catalog);
+        resolveExprInPlace(e->between->hi,    catalog);
+        break;
+    case ExprKind::InList:
+        resolveExprInPlace(e->inList->value, catalog);
+        for (auto& v : e->inList->list) resolveExprInPlace(v, catalog);
+        break;
+    case ExprKind::Case:
+        for (auto& w : e->caseExpr->whenList) {
+            resolveExprInPlace(w.cond,   catalog);
+            resolveExprInPlace(w.result, catalog);
+        }
+        resolveExprInPlace(e->caseExpr->elseExpr, catalog);
+        break;
+    case ExprKind::Like:
+        resolveExprInPlace(e->likeExpr->value, catalog);
+        break;
+    default:
+        break;
+    }
+    return e;
+}
+
+static void resolveAllScalarSubqs(SelectStmt& stmt, SQLCatalog& catalog) {
+    // Walk SELECT list, WHERE, HAVING
+    for (auto& item : stmt.selectList)
+        if (!item.isStar) resolveExprInPlace(item.expr, catalog);
+    resolveExprInPlace(stmt.whereExpr,  catalog);
+    resolveExprInPlace(stmt.havingExpr, catalog);
+    for (auto& gb : stmt.groupByList) resolveExprInPlace(gb, catalog);
+    for (auto& ob : stmt.orderByList)  resolveExprInPlace(ob.expr, catalog);
+}
+
+// ─── runQueryImpl ─────────────────────────────────────────────────────────────
+// Core pipeline: pre-resolve derived tables and scalar subqueries, then
+// parse → plan → JIT → execute.  `catalog` already contains base tables.
+
+static QueryResult runQueryImpl(SelectStmt& stmt, SQLCatalog& catalog,
+                                const ExplainOptions* explain,
+                                std::ostream* out) {
     std::ostream& o = out ? *out : std::cout;
 
-    // Step 1: Register tables in catalog
-    SQLCatalog catalog;
-    for (const InMemoryTable* tbl : tables)
-        catalog.registerTable(tbl);
+    // Resolve derived tables in FROM (depth-first, recursive).
+    std::vector<std::unique_ptr<InMemoryTable>> derivedOwned;
+    resolveDerivedTables(stmt, catalog, derivedOwned);
 
-    // Step 2: Parse SQL string → SelectStmt AST
-    SelectStmt stmt = parseSQL(sql);
+    // Substitute scalar subqueries in WHERE / HAVING / SELECT.
+    resolveAllScalarSubqs(stmt, catalog);
 
-    // Step 3: Create compilation context (owns the IRProgram)
+    // Create compilation context (owns the IRProgram).
     CompilationContext ctx;
     ctx.program.beginFunction("sql_query", IRType::Void, {});
 
-    // Step 4: Plan → build OperatorTranslator tree (Tidy Tuples Layer 1)
+    // Plan → build OperatorTranslator tree (Tidy Tuples Layer 1).
     QueryPlanner planner(ctx, catalog);
     PlanResult plan = planner.plan(stmt);
 
@@ -189,14 +318,14 @@ QueryResult runQuery(const std::string& sql,
         o << "\n";
     }
 
-    // Step 5: Create PrintTranslator as the root consumer.
+    // Create PrintTranslator as the root consumer.
     PrintTranslator printer(ctx, plan.outputIUs);
 
-    // Step 6: Trigger produce/consume — generates all Umbra IR.
+    // Trigger produce/consume — generates all Umbra IR.
     plan.root->produce(&printer);
     ctx.program.addReturn();
 
-    // Step 7: Run DCE
+    // Run DCE.
     size_t instrsBefore = 0;
     for (auto& fn : ctx.program.functions)
         for (auto& blk : fn.blocks)
@@ -218,7 +347,7 @@ QueryResult runQuery(const std::string& sql,
         printIR(ctx.program, o);
     }
 
-    // Step 8: Compile via Flying Start → real native machine code.
+    // Compile via Flying Start → real native machine code.
     FlyingStartBackend backend;
     FlyingStartBackend::QueryFn fn = backend.compile(
         ctx.program, ctx.program.functions[0]);
@@ -240,26 +369,24 @@ QueryResult runQuery(const std::string& sql,
         return qr;
     }
 
-    // Step 9: Execute the JIT-compiled function.
+    // Execute the JIT-compiled function.
     backend.execute(fn);
-
-    // Step 10: Release JIT memory
     backend.release(fn);
 
-    // Step 11: Collect results
+    // Collect results.
     QueryResult qr;
     qr.columnNames = plan.columnNames;
     qr.rows        = std::move(printer.rows);
     for (const IU* iu : plan.outputIUs)
         qr.columnTypes.push_back(iu->type);
 
-    // Apply DISTINCT (sort + unique)
+    // Apply DISTINCT (sort + unique).
     if (plan.distinct) {
         std::sort(qr.rows.begin(), qr.rows.end());
         qr.rows.erase(std::unique(qr.rows.begin(), qr.rows.end()), qr.rows.end());
     }
 
-    // Apply ORDER BY
+    // Apply ORDER BY.
     if (!plan.orderByIndices.empty()) {
         auto& ord = plan.orderByIndices;
         std::stable_sort(qr.rows.begin(), qr.rows.end(),
@@ -272,10 +399,25 @@ QueryResult runQuery(const std::string& sql,
             });
     }
 
-    // Apply LIMIT
+    // Apply LIMIT.
     if (stmt.limit >= 0 && (int64_t)qr.rows.size() > stmt.limit)
         qr.rows.resize((size_t)stmt.limit);
 
     cleanupPlan();
     return qr;
+}
+
+// ─── runQuery ─────────────────────────────────────────────────────────────────
+// Public entry point: registers base tables in catalog, then delegates to runQueryImpl.
+
+QueryResult runQuery(const std::string& sql,
+                     const std::vector<const InMemoryTable*>& tables,
+                     const ExplainOptions* explain,
+                     std::ostream* out) {
+    SQLCatalog catalog;
+    for (const InMemoryTable* tbl : tables)
+        catalog.registerTable(tbl);
+
+    SelectStmt stmt = parseSQL(sql);
+    return runQueryImpl(stmt, catalog, explain, out);
 }

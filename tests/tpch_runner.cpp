@@ -185,7 +185,29 @@ group by l_returnflag, l_linestatus
 order by l_returnflag, l_linestatus
 )", tables);
 
-    std::cout << "=== Q2: Minimum Cost Supplier ===\n  SKIP: requires correlated subquery\n\n";
+    // Q2: Minimum Cost Supplier
+    runTpchQuery("Q2: Minimum Cost Supplier", R"(
+select s_acctbal, s_name, n_name, p_partkey, p_mfgr, s_address, s_phone, s_comment
+from partsupp, part, supplier, nation, region,
+     (select ps_partkey as ps_pk, min(ps_supplycost) as min_cost
+      from partsupp, supplier, nation, region
+      where ps_suppkey = s_suppkey
+        and s_nationkey = n_nationkey
+        and n_regionkey = r_regionkey
+        and r_name = 'EUROPE'
+      group by ps_partkey) mincost
+where p_partkey = ps_partkey
+  and s_suppkey = ps_suppkey
+  and p_partkey = mincost.ps_pk
+  and ps_supplycost = mincost.min_cost
+  and p_size = 15
+  and p_type like '%BRASS'
+  and s_nationkey = n_nationkey
+  and n_regionkey = r_regionkey
+  and r_name = 'EUROPE'
+order by s_acctbal desc, n_name, s_name, p_partkey
+limit 10
+)", tables);
 
     // Q3
     runTpchQuery("Q3: Shipping Priority", R"(
@@ -244,9 +266,72 @@ where l_shipdate >= 19940101
   and l_quantity < 24.0
 )", tables);
 
-    std::cout << "=== Q7: Volume Shipping ===\n  SKIP: requires derived table subquery\n\n";
-    std::cout << "=== Q8: National Market Share ===\n  SKIP: requires derived table subquery\n\n";
-    std::cout << "=== Q9: Product Type Profit Measure ===\n  SKIP: requires derived table subquery\n\n";
+    // Q7: Volume Shipping
+    runTpchQuery("Q7: Volume Shipping", R"(
+select supp_nation, cust_nation, l_year,
+  sum(volume) as revenue
+from (
+  select n1.n_name as supp_nation, n2.n_name as cust_nation,
+    l_shipdate / 10000 as l_year,
+    l_extendedprice * (1 - l_discount) as volume
+  from supplier, lineitem, orders, customer, nation n1, nation n2
+  where s_suppkey = l_suppkey
+    and o_orderkey = l_orderkey
+    and c_custkey = o_custkey
+    and s_nationkey = n1.n_nationkey
+    and c_nationkey = n2.n_nationkey
+    and ((n1.n_name = 'FRANCE' and n2.n_name = 'GERMANY')
+      or (n1.n_name = 'GERMANY' and n2.n_name = 'FRANCE'))
+    and l_shipdate >= 19950101
+    and l_shipdate <= 19961231
+) shipping
+group by supp_nation, cust_nation, l_year
+order by supp_nation, cust_nation, l_year
+)", tables);
+
+    // Q8: National Market Share
+    runTpchQuery("Q8: National Market Share", R"(
+select o_year, sum(case when nation = 'BRAZIL' then volume else 0 end) / sum(volume) as mkt_share
+from (
+  select o_orderdate / 10000 as o_year,
+    l_extendedprice * (1 - l_discount) as volume,
+    n2.n_name as nation
+  from lineitem, part, supplier, orders, customer, nation n1, nation n2, region
+  where p_partkey = l_partkey
+    and s_suppkey = l_suppkey
+    and l_orderkey = o_orderkey
+    and o_custkey = c_custkey
+    and c_nationkey = n1.n_nationkey
+    and n1.n_regionkey = r_regionkey
+    and r_name = 'AMERICA'
+    and s_nationkey = n2.n_nationkey
+    and o_orderdate >= 19950101
+    and o_orderdate <= 19961231
+    and p_type = 'ECONOMY ANODIZED STEEL'
+) all_nations
+group by o_year
+order by o_year
+)", tables);
+
+    // Q9: Product Type Profit Measure
+    runTpchQuery("Q9: Product Type Profit Measure", R"(
+select nation, o_year, sum(amount) as sum_profit
+from (
+  select n_name as nation,
+    o_orderdate / 10000 as o_year,
+    l_extendedprice * (1 - l_discount) - ps_supplycost * l_quantity as amount
+  from lineitem, partsupp, part, supplier, orders, nation
+  where ps_suppkey = l_suppkey
+    and ps_partkey = l_partkey
+    and p_partkey = l_partkey
+    and s_suppkey = l_suppkey
+    and o_orderkey = l_orderkey
+    and s_nationkey = n_nationkey
+    and p_name like '%green%'
+) profit
+group by nation, o_year
+order by nation, o_year desc
+)", tables);
 
     // Q10
     runTpchQuery("Q10: Returned Item Reporting", R"(
@@ -265,7 +350,23 @@ order by revenue desc
 limit 20
 )", tables);
 
-    std::cout << "=== Q11: Important Stock Identification ===\n  SKIP: requires subquery in HAVING\n\n";
+    // Q11: Important Stock Identification
+    runTpchQuery("Q11: Important Stock Identification", R"(
+select ps_partkey, sum(ps_supplycost * ps_availqty) as value
+from partsupp, supplier, nation
+where ps_suppkey = s_suppkey
+  and s_nationkey = n_nationkey
+  and n_name = 'GERMANY'
+group by ps_partkey
+having sum(ps_supplycost * ps_availqty) > (
+  select sum(ps_supplycost * ps_availqty) * 0.0001
+  from partsupp, supplier, nation
+  where ps_suppkey = s_suppkey
+    and s_nationkey = n_nationkey
+    and n_name = 'GERMANY'
+)
+order by value desc
+)", tables);
 
     // Q12: Shipping Modes and Order Priority
     runTpchQuery("Q12: Shipping Modes and Order Priority", R"(
@@ -295,7 +396,23 @@ where l_partkey = p_partkey
   and l_shipdate < 19951001
 )", tables);
 
-    std::cout << "=== Q15: Top Supplier ===\n  SKIP: requires CREATE VIEW\n\n";
+    // Q15: Top Supplier (reformulated without CREATE VIEW using derived tables)
+    runTpchQuery("Q15: Top Supplier", R"(
+select s_suppkey, s_name, s_address, s_phone, total_revenue
+from supplier,
+     (select l_suppkey as supplier_no,
+             sum(l_extendedprice * (1 - l_discount)) as total_revenue
+      from lineitem
+      where l_shipdate >= 19960101 and l_shipdate < 19960401
+      group by l_suppkey) revenue0
+where s_suppkey = revenue0.supplier_no
+  and total_revenue = (select max(total_revenue)
+                       from (select sum(l_extendedprice * (1 - l_discount)) as total_revenue
+                             from lineitem
+                             where l_shipdate >= 19960101 and l_shipdate < 19960401
+                             group by l_suppkey) r2)
+order by s_suppkey
+)", tables);
 
     // Q16: Parts/Supplier Relationship
     runTpchQuery("Q16: Parts/Supplier Relationship", R"(
@@ -313,7 +430,19 @@ group by p_brand, p_type, p_size
 order by supplier_cnt desc, p_brand, p_type, p_size
 limit 20
 )", tables);
-    std::cout << "=== Q17: Small-Quantity-Order Revenue ===\n  SKIP: requires correlated subquery\n\n";
+    // Q17: Small-Quantity-Order Revenue
+    runTpchQuery("Q17: Small-Quantity-Order Revenue", R"(
+select sum(l1.l_extendedprice) / 7.0 as avg_yearly
+from lineitem l1, part,
+     (select l_partkey, 0.2 * avg(l_quantity) as threshold
+      from lineitem
+      group by l_partkey) l_avg
+where p_partkey = l1.l_partkey
+  and p_partkey = l_avg.l_partkey
+  and p_brand = 'Brand#23'
+  and p_container = 'MED BOX'
+  and l1.l_quantity < l_avg.threshold
+)", tables);
 
     // Q18: Large Volume Customer (rewritten: move the IN subquery condition to outer HAVING)
     runTpchQuery("Q18: Large Volume Customer", R"(
@@ -348,7 +477,27 @@ where p_partkey = l_partkey
         and p_size between 1 and 15))
 )", tables);
 
-    std::cout << "=== Q20: Potential Part Promotion ===\n  SKIP: requires IN subquery\n\n";
+    // Q20: Potential Part Promotion (reformulated using nested derived tables)
+    runTpchQuery("Q20: Potential Part Promotion", R"(
+select s_name, s_address
+from supplier, nation,
+     (select distinct ps_suppkey as sup_key
+      from partsupp,
+           (select l_partkey, l_suppkey, 0.5 * sum(l_quantity) as half_qty
+            from lineitem
+            where l_shipdate >= 19940101
+              and l_shipdate < 19950101
+            group by l_partkey, l_suppkey) lsa,
+           (select p_partkey from part where p_name like 'forest%') fp
+      where ps_partkey = fp.p_partkey
+        and ps_partkey = lsa.l_partkey
+        and ps_suppkey = lsa.l_suppkey
+        and ps_availqty > lsa.half_qty) sup_cands
+where s_suppkey = sup_cands.sup_key
+  and s_nationkey = n_nationkey
+  and n_name = 'CANADA'
+order by s_name
+)", tables);
     runTpchQuery("Q21: Suppliers Who Kept Orders Waiting", R"(
 select s_name, count(*) as numwait
 from supplier, lineitem l1, orders, nation

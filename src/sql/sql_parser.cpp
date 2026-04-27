@@ -131,17 +131,37 @@ private:
     }
 
     // ── FROM list: tableName [alias] (, tableName [alias])* ──────────────────
+    // Also handles derived tables: (SELECT ...) alias
     std::vector<TableRef> parseFromList() {
         std::vector<TableRef> refs;
 
         do {
             TableRef ref;
-            ref.tableName = expect(TokenKind::IDENT, "Expected table name").text;
-            // Optional alias (no AS keyword — just IDENT after table name)
-            if (at(TokenKind::IDENT)) {
-                ref.alias = consume().text;
+            if (at(TokenKind::LPAREN)) {
+                // Could be a derived table: (SELECT ...)
+                consume();
+                if (at(TokenKind::KW_SELECT)) {
+                    // Derived table subquery
+                    auto sub = std::make_unique<SelectStmt>(parseSelectCore(/*topLevel=*/false));
+                    expect(TokenKind::RPAREN, "Expected ')' after derived table");
+                    // Require alias
+                    if (!at(TokenKind::IDENT))
+                        throw std::runtime_error("Derived table requires an alias");
+                    std::string alias = consume().text;
+                    ref.alias     = alias;
+                    ref.tableName = alias;
+                    ref.subquery  = std::move(sub);
+                } else {
+                    throw std::runtime_error("Expected SELECT after '(' in FROM list");
+                }
             } else {
-                ref.alias = ref.tableName;
+                ref.tableName = expect(TokenKind::IDENT, "Expected table name").text;
+                // Optional alias (no AS keyword — just IDENT after table name)
+                if (at(TokenKind::IDENT)) {
+                    ref.alias = consume().text;
+                } else {
+                    ref.alias = ref.tableName;
+                }
             }
             refs.push_back(std::move(ref));
         } while (tryConsume(TokenKind::COMMA));
@@ -476,6 +496,16 @@ private:
 
         if (at(TokenKind::LPAREN)) {
             consume();
+            // Scalar subquery: (SELECT ...)
+            if (at(TokenKind::KW_SELECT)) {
+                auto sub = std::make_unique<SelectStmt>(parseSelectCore(/*topLevel=*/false));
+                expect(TokenKind::RPAREN, "Expected ')' after scalar subquery");
+                auto e = std::make_unique<Expr>();
+                e->kind       = ExprKind::ScalarSubquery;
+                e->scalarSubq = std::make_unique<ScalarSubqExpr>();
+                e->scalarSubq->stmt = std::move(sub);
+                return e;
+            }
             auto e = parseOrExpr();
             expect(TokenKind::RPAREN, "Expected ')'");
             return e;

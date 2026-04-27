@@ -27,6 +27,8 @@ public:
                       std::vector<Proj> projs)
         : OperatorTranslator(ctx), child(child), projections(std::move(projs)) {}
 
+    OperatorTranslator* childOp() const { return child; }
+
     void produce(OperatorTranslator* par) override {
         parent = par;
         child->produce(this);

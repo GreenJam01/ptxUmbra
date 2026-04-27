@@ -96,6 +96,9 @@ void QueryPlanner::collectAggFuncs(const Expr* e,
     case ExprKind::Exists:
         // Subquery aggregates are irrelevant to the outer query's aggregation.
         return;
+    case ExprKind::ScalarSubquery:
+        // Already substituted with a constant before planning; nothing to collect.
+        return;
     case ExprKind::Case:
         for (auto& w : e->caseExpr->whenList) {
             collectAggFuncs(w.cond.get(),   out);
@@ -144,6 +147,9 @@ void QueryPlanner::collectAliases(const Expr* e, std::vector<std::string>& out) 
         break;
     case ExprKind::Exists:
         // Don't traverse into the subquery — inner aliases are not outer aliases.
+        break;
+    case ExprKind::ScalarSubquery:
+        // Already substituted with a constant before planning.
         break;
     case ExprKind::Case:
         for (auto& w : e->caseExpr->whenList) {
@@ -354,6 +360,10 @@ SQLValue QueryPlanner::evalExpr(const Expr* e, ConsumerScope& scope) {
     case ExprKind::Exists:
         throw std::runtime_error(
             "EXISTS expression reached evalExpr — should have been handled by semijoin planning");
+
+    case ExprKind::ScalarSubquery:
+        throw std::runtime_error(
+            "ScalarSubquery reached evalExpr — should have been substituted by runner");
 
     case ExprKind::Like: {
         // Plan-time: enumerate all strings matching the pattern from the source table's string dict.
@@ -682,37 +692,34 @@ PlanResult QueryPlanner::plan(const SelectStmt& stmt) {
                 // Same-table equality — falls through to single-alias filter below
             }
 
-            // Non-join: classify by number of distinct aliases referenced
-            auto aliasSet = conjunctAliases(c);
-            if (aliasSet.size() == 1) {
-                filterConjuncts[aliasSet[0]].push_back(c);
-            } else if (aliasSet.empty()) {
-                // Unqualified column(s) — resolve and classify as per-table filter
-                // Collect table aliases for all column refs in this conjunct
-                std::vector<std::string> resolvedAliases;
-                std::function<void(const Expr*)> gatherAliases = [&](const Expr* e) {
-                    if (!e) return;
-                    if (e->kind == ExprKind::ColumnRef) {
-                        std::string a = e->colRef.tableAlias;
-                        if (a.empty()) { try { a = resolveAlias(e->colRef); } catch (...) {} }
-                        if (!a.empty()) {
-                            bool dup = false;
-                            for (auto& x : resolvedAliases) if (x == a) { dup = true; break; }
-                            if (!dup) resolvedAliases.push_back(a);
-                        }
-                    } else if (e->kind == ExprKind::BinOp) {
-                        gatherAliases(e->binOp->left.get());
-                        gatherAliases(e->binOp->right.get());
-                    } else if (e->kind == ExprKind::Between) {
-                        gatherAliases(e->between->value.get());
+            // Non-join: classify by all distinct aliases referenced, resolving
+            // unqualified column refs so mixed predicates (one qualified, one not)
+            // are correctly identified as multi-table post-join filters.
+            std::vector<std::string> allAliases = conjunctAliases(c);
+            std::function<void(const Expr*)> gatherUnqualified = [&](const Expr* e) {
+                if (!e) return;
+                if (e->kind == ExprKind::ColumnRef && e->colRef.tableAlias.empty()) {
+                    std::string a;
+                    try { a = resolveAlias(e->colRef); } catch (...) {}
+                    if (!a.empty()) {
+                        bool dup = false;
+                        for (auto& x : allAliases) if (x == a) { dup = true; break; }
+                        if (!dup) allAliases.push_back(a);
                     }
-                };
-                gatherAliases(c);
-                if (resolvedAliases.size() == 1) {
-                    filterConjuncts[resolvedAliases[0]].push_back(c);
-                } else {
-                    postJoinFilters.push_back(c);
+                } else if (e->kind == ExprKind::BinOp) {
+                    gatherUnqualified(e->binOp->left.get());
+                    gatherUnqualified(e->binOp->right.get());
+                } else if (e->kind == ExprKind::Between) {
+                    gatherUnqualified(e->between->value.get());
+                } else if (e->kind == ExprKind::Like) {
+                    gatherUnqualified(e->likeExpr->value.get());
                 }
+            };
+            gatherUnqualified(c);
+            if (allAliases.size() == 1) {
+                filterConjuncts[allAliases[0]].push_back(c);
+            } else if (allAliases.empty()) {
+                postJoinFilters.push_back(c);
             } else {
                 // Multi-table filter (not an equi-join) — post-join
                 postJoinFilters.push_back(c);
@@ -830,30 +837,32 @@ PlanResult QueryPlanner::plan(const SelectStmt& stmt) {
     bool hasAgg = !stmt.groupByList.empty() || !allAggFuncs.empty();
     std::vector<IU*> groupKeyIUs;
 
-    if (hasAgg) {
-        // Infer expression result type (recursive to handle BinaryOp)
-        std::function<SQLType(const Expr*)> inferExprType = [&](const Expr* ex) -> SQLType {
-            if (ex->kind == ExprKind::ColumnRef) return resolveColumn(ex->colRef)->type;
-            if (ex->kind == ExprKind::FloatLiteral) return SQLType::Double;
-            if (ex->kind == ExprKind::StrLiteral)   return SQLType::Varchar;
-            if (ex->kind == ExprKind::IntLiteral)   return SQLType::Integer;
-            if (ex->kind == ExprKind::BinOp) {
-                SQLType lt = inferExprType(ex->binOp->left.get());
-                SQLType rt = inferExprType(ex->binOp->right.get());
-                if (lt == SQLType::Double || rt == SQLType::Double) return SQLType::Double;
-                return lt;
-            }
-            if (ex->kind == ExprKind::Case) {
-                // Any Double branch promotes the whole CASE to Double
-                for (auto& w : ex->caseExpr->whenList)
-                    if (inferExprType(w.result.get()) == SQLType::Double) return SQLType::Double;
-                if (ex->caseExpr->elseExpr &&
-                    inferExprType(ex->caseExpr->elseExpr.get()) == SQLType::Double)
-                    return SQLType::Double;
-                return SQLType::Integer;
-            }
+    // Infer expression result type (recursive, handles BinOp / Case).
+    // Defined here (not inside `if (hasAgg)`) so the non-aggregate path can use it.
+    std::function<SQLType(const Expr*)> inferExprType = [&](const Expr* ex) -> SQLType {
+        if (ex->kind == ExprKind::ColumnRef) return resolveColumn(ex->colRef)->type;
+        if (ex->kind == ExprKind::FloatLiteral) return SQLType::Double;
+        if (ex->kind == ExprKind::StrLiteral)   return SQLType::Varchar;
+        if (ex->kind == ExprKind::IntLiteral)   return SQLType::Integer;
+        if (ex->kind == ExprKind::BinOp) {
+            SQLType lt = inferExprType(ex->binOp->left.get());
+            SQLType rt = inferExprType(ex->binOp->right.get());
+            if (lt == SQLType::Double || rt == SQLType::Double) return SQLType::Double;
+            return lt;
+        }
+        if (ex->kind == ExprKind::Case) {
+            // Any Double branch promotes the whole CASE to Double
+            for (auto& w : ex->caseExpr->whenList)
+                if (inferExprType(w.result.get()) == SQLType::Double) return SQLType::Double;
+            if (ex->caseExpr->elseExpr &&
+                inferExprType(ex->caseExpr->elseExpr.get()) == SQLType::Double)
+                return SQLType::Double;
             return SQLType::Integer;
-        };
+        }
+        return SQLType::Integer;
+    };
+
+    if (hasAgg) {
 
         // Build GroupSpec list
         std::vector<GroupSpec> groupSpecs;
@@ -1010,6 +1019,9 @@ PlanResult QueryPlanner::plan(const SelectStmt& stmt) {
             result.root = planRoot;
         }
     } else {
+        // Non-aggregate path: SELECT list may contain ColumnRefs or computed expressions.
+        // Computed expressions are materialized via a ProjectTranslator.
+        std::vector<ProjectTranslator::Proj> projections;
         for (const SelectItem& item : stmt.selectList) {
             if (item.isStar) {
                 // Expand * → all columns in FROM order
@@ -1021,20 +1033,26 @@ PlanResult QueryPlanner::plan(const SelectStmt& stmt) {
                         result.columnNames.push_back(col);
                     }
                 }
+            } else if (item.expr->kind == ExprKind::ColumnRef) {
+                IU* iu = resolveColumn(item.expr->colRef);
+                result.outputIUs.push_back(iu);
+                result.columnNames.push_back(
+                    item.alias.empty() ? item.expr->colRef.colName : item.alias);
             } else {
-                // Must be a ColumnRef in the SELECT list
-                if (item.expr->kind == ExprKind::ColumnRef) {
-                    IU* iu = resolveColumn(item.expr->colRef);
-                    result.outputIUs.push_back(iu);
-                    result.columnNames.push_back(
-                        item.alias.empty() ? item.expr->colRef.colName : item.alias);
-                } else {
-                    // For non-column expressions in SELECT we'd need to evaluate
-                    // them — not supported yet.
-                    throw std::runtime_error(
-                        "Only column references supported in SELECT list");
-                }
+                // Computed expression: emit via ProjectTranslator
+                std::string colName = item.alias.empty() ? exprStructKey(item.expr.get()) : item.alias;
+                SQLType exprType = inferExprType(item.expr.get());
+                IU* projIU = ctx.createIU(colName, exprType);
+                result.outputIUs.push_back(projIU);
+                result.columnNames.push_back(colName);
+                const Expr* exprPtr = item.expr.get();
+                projections.push_back({projIU,
+                    [this, exprPtr](ConsumerScope& sc) { return evalExpr(exprPtr, sc); }});
             }
+        }
+        if (!projections.empty()) {
+            planRoot = new ProjectTranslator(ctx, planRoot, std::move(projections));
+            result.root = planRoot;
         }
     }
 

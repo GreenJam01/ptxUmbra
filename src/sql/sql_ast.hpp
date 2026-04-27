@@ -11,18 +11,19 @@
 
 // ─── Expression Kinds ─────────────────────────────────────────────────────────
 enum class ExprKind {
-    ColumnRef,    // table.col or just col
-    IntLiteral,   // 42
-    FloatLiteral, // 3.14
-    StrLiteral,   // 'hello'
-    BinOp,        // lhs op rhs
-    UnaryOp,      // NOT expr / -expr
-    AggFunc,      // SUM/COUNT/AVG/MIN/MAX
-    Between,      // x BETWEEN lo AND hi
-    InList,       // x IN (v1, v2, ...)
-    Exists,       // EXISTS (SELECT ... FROM t WHERE ...) / NOT EXISTS (via UnaryOp NOT)
-    Case,         // CASE WHEN cond THEN result ... [ELSE default] END
-    Like,         // col LIKE 'pattern' / col NOT LIKE 'pattern'
+    ColumnRef,      // table.col or just col
+    IntLiteral,     // 42
+    FloatLiteral,   // 3.14
+    StrLiteral,     // 'hello'
+    BinOp,          // lhs op rhs
+    UnaryOp,        // NOT expr / -expr
+    AggFunc,        // SUM/COUNT/AVG/MIN/MAX
+    Between,        // x BETWEEN lo AND hi
+    InList,         // x IN (v1, v2, ...)
+    Exists,         // EXISTS (SELECT ... FROM t WHERE ...) / NOT EXISTS (via UnaryOp NOT)
+    Case,           // CASE WHEN cond THEN result ... [ELSE default] END
+    Like,           // col LIKE 'pattern' / col NOT LIKE 'pattern'
+    ScalarSubquery, // (SELECT scalar_expr FROM ...)
 };
 
 enum class BinOpKind {
@@ -47,6 +48,9 @@ enum class AggFuncKind { Sum, Count, CountStar, Min, Max, Avg };
 
 struct Expr;
 
+// Forward declaration so TableRef can hold a subquery pointer.
+struct SelectStmt;
+
 struct ColumnRef {
     std::string tableAlias;  // empty if unqualified
     std::string colName;
@@ -57,6 +61,8 @@ struct ColumnRef {
 struct TableRef {
     std::string tableName;
     std::string alias;      // may equal tableName if no alias given
+    // Non-null for derived tables: (SELECT ...) alias
+    std::unique_ptr<SelectStmt> subquery;
 };
 
 // ─── EXISTS subquery (stores FROM + WHERE; SELECT list irrelevant for semijoin)
@@ -80,6 +86,11 @@ struct LikeExpr {
     std::unique_ptr<Expr> value;   // the column/expression being matched
     std::string           pattern; // raw SQL LIKE pattern string (not hashed)
     bool                  negated = false;
+};
+
+// ─── Scalar subquery expression: (SELECT expr FROM ...) ───────────────────────
+struct ScalarSubqExpr {
+    std::unique_ptr<SelectStmt> stmt;
 };
 
 struct BinOpExpr {
@@ -119,14 +130,15 @@ struct Expr {
     int64_t     intVal{0};          // IntLiteral
     double      floatVal{0.0};      // FloatLiteral
     std::string strVal;             // StrLiteral
-    std::unique_ptr<BinOpExpr>   binOp;
-    std::unique_ptr<UnaryOpExpr> unaryOp;
-    std::unique_ptr<AggFuncExpr> aggFunc;
-    std::unique_ptr<BetweenExpr> between;
-    std::unique_ptr<InListExpr>  inList;
-    std::unique_ptr<ExistsExpr>  exists;
-    std::unique_ptr<CaseExpr>    caseExpr;
-    std::unique_ptr<LikeExpr>    likeExpr;
+    std::unique_ptr<BinOpExpr>    binOp;
+    std::unique_ptr<UnaryOpExpr>  unaryOp;
+    std::unique_ptr<AggFuncExpr>  aggFunc;
+    std::unique_ptr<BetweenExpr>  between;
+    std::unique_ptr<InListExpr>   inList;
+    std::unique_ptr<ExistsExpr>   exists;
+    std::unique_ptr<CaseExpr>     caseExpr;
+    std::unique_ptr<LikeExpr>     likeExpr;
+    std::unique_ptr<ScalarSubqExpr> scalarSubq;
 };
 
 // ─── Order by item ────────────────────────────────────────────────────────────
