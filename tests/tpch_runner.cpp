@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include <future>
 #include <cstring>
 #include <csignal>
 #include <cstdlib>
@@ -96,58 +97,76 @@ int main(int argc, char* argv[]) {
     std::vector<std::unique_ptr<CSVTable>> csvTables;
     std::vector<const InMemoryTable*> tables;
 
-    auto loadTable = [&](const std::string& filename, const std::string& name,
-                          const std::vector<std::string>& cols) {
-        std::string path = dataDir + "/" + filename;
-        std::cout << "Loading " << name << "... ";
-        std::cout.flush();
-        auto t0 = std::chrono::steady_clock::now();
+    // Each entry describes one TBL file to load.
+    struct TableSpec {
+        std::string filename, name;
+        std::vector<std::string> cols;
+    };
+    std::vector<TableSpec> tableSpecs = {
+        {"lineitem.tbl", "lineitem", {
+            "l_orderkey", "l_partkey", "l_suppkey", "l_linenumber",
+            "l_quantity", "l_extendedprice", "l_discount", "l_tax",
+            "l_returnflag", "l_linestatus", "l_shipdate", "l_commitdate",
+            "l_receiptdate", "l_shipinstruct", "l_shipmode", "l_comment"}},
+        {"orders.tbl", "orders", {
+            "o_orderkey", "o_custkey", "o_orderstatus", "o_totalprice",
+            "o_orderdate", "o_orderpriority", "o_clerk", "o_shippriority", "o_comment"}},
+        {"customer.tbl", "customer", {
+            "c_custkey", "c_name", "c_address", "c_nationkey",
+            "c_phone", "c_acctbal", "c_mktsegment", "c_comment"}},
+        {"part.tbl", "part", {
+            "p_partkey", "p_name", "p_mfgr", "p_brand", "p_type",
+            "p_size", "p_container", "p_retailprice", "p_comment"}},
+        {"partsupp.tbl", "partsupp", {
+            "ps_partkey", "ps_suppkey", "ps_availqty", "ps_supplycost", "ps_comment"}},
+        {"supplier.tbl", "supplier", {
+            "s_suppkey", "s_name", "s_address", "s_nationkey",
+            "s_phone", "s_acctbal", "s_comment"}},
+        {"nation.tbl", "nation", {
+            "n_nationkey", "n_name", "n_regionkey", "n_comment"}},
+        {"region.tbl", "region", {
+            "r_regionkey", "r_name", "r_comment"}},
+    };
+
+    // Launch all table loads in parallel. Each loadTBL() call is independent:
+    // it uses a local ifstream, local rawRows, and a per-table StringDict.
+    // mergeDict into g_strings is done sequentially after all futures resolve.
+    using LoadResult = std::pair<std::unique_ptr<CSVTable>, double>;
+    std::vector<std::future<LoadResult>> futures;
+    futures.reserve(tableSpecs.size());
+
+    auto wallStart = std::chrono::steady_clock::now();
+    for (auto& spec : tableSpecs) {
+        futures.push_back(std::async(std::launch::async,
+            [path = dataDir + "/" + spec.filename,
+             name = spec.name, cols = spec.cols]() -> LoadResult {
+                auto t0 = std::chrono::steady_clock::now();
+                auto csv = std::make_unique<CSVTable>(loadTBL(path, name, cols));
+                double ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t0).count();
+                return {std::move(csv), ms};
+            }));
+    }
+
+    // Collect results in original order so the catalog is stable.
+    for (size_t i = 0; i < tableSpecs.size(); ++i) {
         try {
-            auto csv = std::make_unique<CSVTable>(loadTBL(path, name, cols));
-            auto t1 = std::chrono::steady_clock::now();
-            double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            std::cout << csv->table.numRows << " rows ("
+            auto [csv, ms] = futures[i].get();
+            std::cout << "  " << std::left << std::setw(12) << tableSpecs[i].name
+                      << csv->table.numRows << " rows ("
                       << std::fixed << std::setprecision(0) << ms << " ms)\n";
             mergeDict(csv->strings);
             tables.push_back(&csv->table);
             csvTables.push_back(std::move(csv));
         } catch (const std::exception& ex) {
-            std::cout << "FAILED: " << ex.what() << "\n";
+            std::cout << "  " << tableSpecs[i].name << ": FAILED: " << ex.what() << "\n";
         }
-    };
+    }
 
-    loadTable("lineitem.tbl", "lineitem", {
-        "l_orderkey", "l_partkey", "l_suppkey", "l_linenumber",
-        "l_quantity", "l_extendedprice", "l_discount", "l_tax",
-        "l_returnflag", "l_linestatus", "l_shipdate", "l_commitdate",
-        "l_receiptdate", "l_shipinstruct", "l_shipmode", "l_comment"
-    });
-    loadTable("orders.tbl", "orders", {
-        "o_orderkey", "o_custkey", "o_orderstatus", "o_totalprice",
-        "o_orderdate", "o_orderpriority", "o_clerk", "o_shippriority", "o_comment"
-    });
-    loadTable("customer.tbl", "customer", {
-        "c_custkey", "c_name", "c_address", "c_nationkey",
-        "c_phone", "c_acctbal", "c_mktsegment", "c_comment"
-    });
-    loadTable("part.tbl", "part", {
-        "p_partkey", "p_name", "p_mfgr", "p_brand", "p_type",
-        "p_size", "p_container", "p_retailprice", "p_comment"
-    });
-    loadTable("partsupp.tbl", "partsupp", {
-        "ps_partkey", "ps_suppkey", "ps_availqty", "ps_supplycost", "ps_comment"
-    });
-    loadTable("supplier.tbl", "supplier", {
-        "s_suppkey", "s_name", "s_address", "s_nationkey",
-        "s_phone", "s_acctbal", "s_comment"
-    });
-    loadTable("nation.tbl", "nation", {
-        "n_nationkey", "n_name", "n_regionkey", "n_comment"
-    });
-    loadTable("region.tbl", "region", {
-        "r_regionkey", "r_name", "r_comment"
-    });
-    std::cout << "\n";
+    double msWall = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - wallStart).count();
+    std::cout << "  loaded in " << std::fixed << std::setprecision(0)
+              << msWall << " ms\n\n";
 
     // Q1
     runTpchQuery("Q1: Pricing Summary Report", R"(
@@ -265,15 +284,6 @@ order by l_shipmode
 )", tables);
 
     std::cout << "=== Q13: Customer Distribution ===\n  SKIP: requires LEFT JOIN + derived table\n\n";
-
-    // Q14 simplified (no CASE) - isolation test
-    runTpchQuery("Q14-simple: Sum without CASE", R"(
-select sum(l_extendedprice * (1 - l_discount)) as revenue
-from lineitem, part
-where l_partkey = p_partkey
-  and l_shipdate >= 19950901
-  and l_shipdate < 19951001
-)", tables);
 
     // Q14: Promotion Effect
     runTpchQuery("Q14: Promotion Effect", R"(

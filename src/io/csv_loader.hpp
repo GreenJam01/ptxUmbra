@@ -20,14 +20,17 @@
 #include <cctype>
 #include <cstring>
 
-// FNV-1a 64-bit hash
-static inline uint64_t fnv1a_hash64(const std::string& s) {
+// FNV-1a 64-bit hash over a raw byte range
+static inline uint64_t fnv1a_hash64(const char* data, size_t len) {
     uint64_t h = 14695981039346656037ULL;
-    for (unsigned char c : s) {
-        h ^= c;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= static_cast<unsigned char>(data[i]);
         h *= 1099511628211ULL;
     }
     return h;
+}
+static inline uint64_t fnv1a_hash64(const std::string& s) {
+    return fnv1a_hash64(s.data(), s.size());
 }
 
 // String interning dictionary: string → FNV-1a hash (stable across loads)
@@ -41,6 +44,16 @@ struct StringDict {
         int64_t h = static_cast<int64_t>(fnv1a_hash64(s));
         strToId[s] = h;
         idToStr[h] = s;
+        return h;
+    }
+
+    // Intern from a raw char range — avoids heap allocation for repeated strings.
+    int64_t internRaw(const char* data, size_t len) {
+        int64_t h = static_cast<int64_t>(fnv1a_hash64(data, len));
+        if (idToStr.count(h)) return h;   // already known — no string construction
+        std::string s(data, len);
+        strToId[s] = h;
+        idToStr[h] = std::move(s);
         return h;
     }
 
@@ -294,11 +307,18 @@ inline CSVTable loadCSV(const std::string& path, const std::string& tableName) {
 // Load a TPC-H .tbl file (pipe-delimited, no header, trailing '|' on each line).
 // colNames: explicit column names for the schema.
 // Dates (YYYY-MM-DD) are converted to integer YYYYMMDD.
+// Single-pass design: reads a 200-row sample for type detection, then fills
+// columns directly without materialising all rows in memory.
 inline CSVTable loadTBL(const std::string& path, const std::string& tableName,
                          const std::vector<std::string>& colNames) {
     std::ifstream file(path);
     if (!file.is_open())
         throw std::runtime_error("Cannot open TBL file: " + path);
+
+    // Snapshot file size for row-count estimation later
+    file.seekg(0, std::ios::end);
+    auto fileSize = static_cast<size_t>(file.tellg());
+    file.seekg(0, std::ios::beg);
 
     CSVTable result;
     InMemoryTable& tbl = result.table;
@@ -310,78 +330,125 @@ inline CSVTable loadTBL(const std::string& path, const std::string& tableName,
     tbl.columns.resize(numCols);
     result.isStringCol.resize(numCols, false);
 
-    std::vector<std::vector<std::string>> rawRows;
-    rawRows.reserve(65536);
-
     std::vector<bool> sawNonInt(numCols, false);
     std::vector<bool> sawDecimal(numCols, false);
     std::vector<bool> sawDate(numCols, false);
 
+    // ── Phase 1: read up to 200 rows as a type-detection sample ──────────────
+    std::vector<std::vector<std::string>> sample;
+    sample.reserve(200);
     std::string line;
-    size_t typeCheckRows = 0;
 
-    while (std::getline(file, line)) {
+    while (sample.size() < 200 && std::getline(file, line)) {
         if (line.empty() || line == "\r") continue;
         if (!line.empty() && line.back() == '\r') line.pop_back();
         auto fields = pipeSplitLine(line);
         fields.resize(numCols);
-        rawRows.push_back(std::move(fields));
-
-        if (typeCheckRows < 200) {
-            for (size_t c = 0; c < numCols; ++c) {
-                const std::string& cell = rawRows.back()[c];
-                if (cell.empty()) continue;
-                double ddummy; int64_t dummy;
-                if (isDateStr(cell)) {
-                    sawDate[c] = true;
-                } else if (tryParseDouble(cell, ddummy)) {
-                    sawDecimal[c] = true;
-                } else if (!tryParseInt(cell, dummy)) {
-                    sawNonInt[c] = true;
-                }
-            }
-            ++typeCheckRows;
+        for (size_t c = 0; c < numCols; ++c) {
+            const std::string& cell = fields[c];
+            if (cell.empty()) continue;
+            double ddummy; int64_t dummy;
+            if (isDateStr(cell))                  sawDate[c]    = true;
+            else if (tryParseDouble(cell, ddummy)) sawDecimal[c] = true;
+            else if (!tryParseInt(cell, dummy))    sawNonInt[c]  = true;
         }
+        sample.push_back(std::move(fields));
     }
 
+    // ── Determine final column kinds ──────────────────────────────────────────
+    enum class ColKind : uint8_t { Int, Double, Date, Str };
+    std::vector<ColKind> colKind(numCols);
     for (size_t c = 0; c < numCols; ++c) {
         if (sawDate[c]) {
-            result.isStringCol[c] = false;
+            colKind[c] = ColKind::Date;
             tbl.columnTypes.push_back(SQLType::Integer);
         } else if (sawNonInt[c]) {
+            colKind[c] = ColKind::Str;
             result.isStringCol[c] = true;
             tbl.columnTypes.push_back(SQLType::Varchar);
         } else if (sawDecimal[c]) {
+            colKind[c] = ColKind::Double;
             tbl.columnTypes.push_back(SQLType::Double);
         } else {
+            colKind[c] = ColKind::Int;
             tbl.columnTypes.push_back(SQLType::Integer);
         }
     }
 
-    tbl.numRows = rawRows.size();
-    for (size_t c = 0; c < numCols; ++c)
-        tbl.columns[c].resize(tbl.numRows, 0);
-
-    for (size_t row = 0; row < rawRows.size(); ++row) {
-        for (size_t c = 0; c < numCols; ++c) {
-            const std::string& cell = rawRows[row][c];
-            if (sawDate[c]) {
-                tbl.columns[c][row] = isDateStr(cell) ? parseDateInt(cell) : 0;
-            } else if (result.isStringCol[c]) {
-                tbl.columns[c][row] = cell.empty() ? 0 : result.strings.intern(cell);
-            } else if (tbl.columnTypes[c] == SQLType::Double) {
-                double d = 0.0;
-                tryParseDouble(cell, d);
-                int64_t bits;
-                std::memcpy(&bits, &d, sizeof(bits));
-                tbl.columns[c][row] = bits;
-            } else {
-                int64_t v = 0;
-                tryParseInt(cell, v);
-                tbl.columns[c][row] = v;
-            }
-        }
+    // Estimate total row count from file size and bytes consumed by the sample
+    size_t estimatedRows = 65536;
+    if (!sample.empty()) {
+        auto sampleEndPos = static_cast<size_t>(file.tellg());
+        size_t avgBytesPerRow = sampleEndPos / sample.size();
+        if (avgBytesPerRow > 0)
+            estimatedRows = fileSize / avgBytesPerRow + sample.size();
     }
+    for (size_t c = 0; c < numCols; ++c)
+        tbl.columns[c].reserve(estimatedRows);
+
+    // ── Parse one field from a raw char range and push into column c ─────────
+    auto pushField = [&](size_t c, const char* fs, const char* fe) {
+        int64_t v = 0;
+        size_t flen = static_cast<size_t>(fe - fs);
+        switch (colKind[c]) {
+            case ColKind::Date:
+                if (flen == 10) {
+                    int y = (fs[0]-'0')*1000+(fs[1]-'0')*100+(fs[2]-'0')*10+(fs[3]-'0');
+                    int m = (fs[5]-'0')*10+(fs[6]-'0');
+                    int d = (fs[8]-'0')*10+(fs[9]-'0');
+                    v = int64_t(y)*10000 + m*100 + d;
+                }
+                break;
+            case ColKind::Int: {
+                bool neg = flen > 0 && fs[0] == '-';
+                int64_t n = 0;
+                for (const char* p = fs + (neg ? 1 : 0); p < fe; ++p)
+                    n = n*10 + (*p - '0');
+                v = neg ? -n : n;
+                break;
+            }
+            case ColKind::Double: {
+                // strtod needs NUL-termination; copy to a small stack buffer
+                char buf[32]; size_t n = std::min(flen, sizeof(buf)-1);
+                std::memcpy(buf, fs, n); buf[n] = '\0';
+                double d = std::strtod(buf, nullptr);
+                std::memcpy(&v, &d, 8);
+                break;
+            }
+            case ColKind::Str:
+                if (flen > 0) v = result.strings.internRaw(fs, flen);
+                break;
+        }
+        tbl.columns[c].push_back(v);
+    };
+
+    // Fill one line: scan for '|' delimiters without allocating a vector<string>
+    auto parseLine = [&](const std::string& ln) {
+        const char* ptr = ln.data();
+        const char* end = ptr + ln.size();
+        for (size_t c = 0; c < numCols; ++c) {
+            const char* fieldStart = ptr;
+            while (ptr < end && *ptr != '|') ++ptr;
+            pushField(c, fieldStart, ptr);
+            if (ptr < end) ++ptr;  // skip '|'
+        }
+    };
+
+    // ── Phase 2: fill sample rows, then stream remaining rows directly ────────
+    for (auto& fields : sample) {
+        // Sample rows are already split; re-use the fast per-field push path
+        for (size_t c = 0; c < numCols; ++c)
+            pushField(c, fields[c].data(), fields[c].data() + fields[c].size());
+    }
+    sample.clear();   // release the 200-row buffer before the main read loop
+
+    while (std::getline(file, line)) {
+        if (line.empty() || line == "\r") continue;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        parseLine(line);
+    }
+
+    tbl.numRows = tbl.columns.empty() ? 0 : tbl.columns[0].size();
 
     // Wire the string dictionary for LIKE plan-time evaluation
     result.table.strings = &result.strings.idToStr;
