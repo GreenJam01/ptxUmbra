@@ -208,10 +208,70 @@ private:
             return e;
         }
 
-        // IN (list)
+        // IN (list) or IN (SELECT subquery)
         if (at(TokenKind::KW_IN)) {
             consume();
             expect(TokenKind::LPAREN, "Expected '(' after IN");
+
+            // Subquery form: col IN (SELECT ...)
+            if (at(TokenKind::KW_SELECT)) {
+                SelectStmt inner = parseSelectCore(/*topLevel=*/false);
+                expect(TokenKind::RPAREN, "Expected ')' after IN subquery");
+
+                // Restrict to simple ColumnRef on both sides so the planner's
+                // semijoin key detection can classify the correlation correctly.
+                if (inner.selectList.size() != 1 || inner.selectList[0].isStar ||
+                    !inner.selectList[0].expr ||
+                    inner.selectList[0].expr->kind != ExprKind::ColumnRef)
+                    throw std::runtime_error(
+                        "IN subquery must SELECT exactly one column reference");
+                if (lhs->kind != ExprKind::ColumnRef)
+                    throw std::runtime_error(
+                        "IN subquery: left-hand side must be a column reference");
+                if (!inner.groupByList.empty() || inner.havingExpr || inner.orderByList.size() > 0)
+                    throw std::runtime_error(
+                        "IN subquery: GROUP BY / HAVING / ORDER BY inside subquery not supported");
+
+                // Transform: outer_col IN (SELECT inner_col FROM t WHERE cond)
+                // → EXISTS (SELECT * FROM t WHERE inner_col = outer_col AND cond)
+                auto eqExpr = std::make_unique<Expr>();
+                eqExpr->kind   = ExprKind::BinOp;
+                eqExpr->binOp  = std::make_unique<BinOpExpr>();
+                eqExpr->binOp->op    = BinOpKind::Eq;
+                eqExpr->binOp->left  = std::move(inner.selectList[0].expr);
+                eqExpr->binOp->right = std::move(lhs);
+
+                std::unique_ptr<Expr> innerWhere;
+                if (inner.whereExpr) {
+                    innerWhere = std::make_unique<Expr>();
+                    innerWhere->kind  = ExprKind::BinOp;
+                    innerWhere->binOp = std::make_unique<BinOpExpr>();
+                    innerWhere->binOp->op    = BinOpKind::And;
+                    innerWhere->binOp->left  = std::move(eqExpr);
+                    innerWhere->binOp->right = std::move(inner.whereExpr);
+                } else {
+                    innerWhere = std::move(eqExpr);
+                }
+
+                auto e = std::make_unique<Expr>();
+                e->kind   = ExprKind::Exists;
+                e->exists = std::make_unique<ExistsExpr>();
+                e->exists->fromList  = std::move(inner.fromList);
+                e->exists->whereExpr = std::move(innerWhere);
+
+                if (notKeyword) {
+                    // NOT IN → NOT EXISTS
+                    auto notE = std::make_unique<Expr>();
+                    notE->kind    = ExprKind::UnaryOp;
+                    notE->unaryOp = std::make_unique<UnaryOpExpr>();
+                    notE->unaryOp->op  = UnaryOpKind::Not;
+                    notE->unaryOp->arg = std::move(e);
+                    return notE;
+                }
+                return e;
+            }
+
+            // Literal list form: col IN (val, val, ...)
             auto e = std::make_unique<Expr>();
             e->kind   = ExprKind::InList;
             e->inList = std::make_unique<InListExpr>();
@@ -394,9 +454,13 @@ private:
                 expect(TokenKind::RPAREN, "Expected ')' after COUNT(*)");
                 return makeAggFunc(AggFuncKind::CountStar, nullptr);
             }
+            // COUNT(DISTINCT col) — mark distinct on the AggFuncExpr
+            bool isDistinct = (kind == AggFuncKind::Count) && tryConsume(TokenKind::KW_DISTINCT);
             auto arg = parseOrExpr();
             expect(TokenKind::RPAREN, "Expected ')' after aggregate arg");
-            return makeAggFunc(kind, std::move(arg));
+            auto e = makeAggFunc(kind, std::move(arg));
+            if (isDistinct) e->aggFunc->distinct = true;
+            return e;
         }
 
         if (at(TokenKind::IDENT)) {

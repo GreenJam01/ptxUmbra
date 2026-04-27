@@ -56,7 +56,7 @@ static std::string aggFuncKey(const AggFuncExpr* af) {
     std::string k;
     switch (af->kind) {
     case AggFuncKind::Sum:       k = "sum:"; break;
-    case AggFuncKind::Count:     k = "count:"; break;
+    case AggFuncKind::Count:     k = af->distinct ? "countdistinct:" : "count:"; break;
     case AggFuncKind::CountStar: return "countstar";
     case AggFuncKind::Min:       k = "min:"; break;
     case AggFuncKind::Max:       k = "max:"; break;
@@ -572,9 +572,13 @@ OperatorTranslator* QueryPlanner::buildExistsSemijoin(const ExistsExpr& sub,
         }
     }
 
-    // Temporarily register inner alias in scans so evalExpr can resolve inner refs
-    // (needed when building the local filter SelectTranslator lambda).
-    scans[innerAlias] = innerScan;
+    // Temporarily register inner alias in scans and aliasTables so evalExpr
+    // can resolve inner column references while building the local filter
+    // SelectTranslator lambda (and when it executes during produce).
+    // Note: these entries persist for the remainder of planning; this is a
+    // known limitation shared with the existing scans-only registration.
+    scans[innerAlias]       = innerScan;
+    aliasTables[innerAlias] = innerTbl;
 
     OperatorTranslator* innerOp = innerScan;
     if (!localFilters.empty()) {
@@ -896,7 +900,7 @@ PlanResult QueryPlanner::plan(const SelectStmt& stmt) {
                 }
                 break;
             case AggFuncKind::Count:
-                kind = AggKind::Count;
+                kind = af->distinct ? AggKind::CountDistinct : AggKind::Count;
                 break;
             case AggFuncKind::CountStar:
                 kind = AggKind::CountStar;

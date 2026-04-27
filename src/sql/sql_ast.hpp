@@ -95,7 +95,8 @@ struct UnaryOpExpr {
 
 struct AggFuncExpr {
     AggFuncKind kind;
-    std::unique_ptr<Expr> arg; // nullptr for CountStar
+    std::unique_ptr<Expr> arg;  // nullptr for CountStar
+    bool distinct = false;      // true for COUNT(DISTINCT col)
 };
 
 struct BetweenExpr {

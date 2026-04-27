@@ -20,6 +20,11 @@ void RuntimeAggTable::initAcc(Entry& e, int specIdx) const {
     case AggKind::Count:
         e.accs[slot] = 0;
         break;
+    case AggKind::CountDistinct:
+        // Distinct set is stored in distSets; the accs slot is unused but allocated
+        // to keep other accumulators' slot indices stable.
+        e.accs[slot] = 0;
+        break;
     case AggKind::Min:
         if (spec.isFloat) {
             double maxVal = std::numeric_limits<double>::max();
@@ -43,7 +48,7 @@ void RuntimeAggTable::initAcc(Entry& e, int specIdx) const {
     }
 }
 
-void RuntimeAggTable::updateAcc(Entry& e, int specIdx, int64_t v) const {
+void RuntimeAggTable::updateAcc(Entry& e, size_t entryIdx, int specIdx, int64_t v) {
     const AccSpec& spec = accSpecs[specIdx];
     int slot = spec.accSlot;
     switch (spec.kind) {
@@ -56,6 +61,10 @@ void RuntimeAggTable::updateAcc(Entry& e, int specIdx, int64_t v) const {
     case AggKind::CountStar:
     case AggKind::Count:
         e.accs[slot]++;
+        break;
+    case AggKind::CountDistinct:
+        // Insert into the per-group distinct set; duplicate inserts are no-ops.
+        distSets[slot][entryIdx].insert(v);
         break;
     case AggKind::Min:
         if (spec.isFloat) {
@@ -81,9 +90,16 @@ void RuntimeAggTable::updateAcc(Entry& e, int specIdx, int64_t v) const {
     }
 }
 
-int64_t RuntimeAggTable::finalizeAcc(const Entry& e, int specIdx) const {
+int64_t RuntimeAggTable::finalizeAcc(const Entry& e, size_t entryIdx, int specIdx) const {
     const AccSpec& spec = accSpecs[specIdx];
     int slot = spec.accSlot;
+    if (spec.kind == AggKind::CountDistinct) {
+        auto slotIt = distSets.find(slot);
+        if (slotIt == distSets.end()) return 0;
+        auto entryIt = slotIt->second.find(entryIdx);
+        if (entryIt == slotIt->second.end()) return 0;
+        return static_cast<int64_t>(entryIt->second.size());
+    }
     if (spec.kind == AggKind::Avg) {
         int64_t count = e.accs[slot + 1];
         if (count == 0) return 0;
@@ -116,7 +132,7 @@ void RuntimeAggTable::upsert(RuntimeAggTable* tbl, uint64_t hash,
             for (int ai = 0; ai < (int)tbl->accSpecs.size(); ++ai) {
                 int64_t v = (tbl->accSpecs[ai].kind == AggKind::CountStar) ? 0
                                                                              : aggArgs[argIdx++];
-                tbl->updateAcc(e, ai, v);
+                tbl->updateAcc(e, entryIdx, ai, v);
             }
             return;
         }
@@ -133,7 +149,7 @@ void RuntimeAggTable::upsert(RuntimeAggTable* tbl, uint64_t hash,
     for (int ai = 0; ai < (int)tbl->accSpecs.size(); ++ai) {
         int64_t v = (tbl->accSpecs[ai].kind == AggKind::CountStar) ? 0
                                                                      : aggArgs[argIdx++];
-        tbl->updateAcc(ne, ai, v);
+        tbl->updateAcc(ne, newIdx, ai, v);
     }
     bucket.push_back(newIdx);
 }
@@ -148,6 +164,7 @@ int64_t RuntimeAggTable::getKey(RuntimeAggTable* tbl, int64_t idx, int64_t keySl
 
 int64_t RuntimeAggTable::getAgg(RuntimeAggTable* tbl, int64_t idx, int64_t aggSpecIdx) {
     return tbl->finalizeAcc(tbl->entries[static_cast<size_t>(idx)],
+                             static_cast<size_t>(idx),
                              static_cast<int>(aggSpecIdx));
 }
 

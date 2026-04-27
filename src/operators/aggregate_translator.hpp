@@ -9,10 +9,11 @@
 #include "../codegen/sql_value.hpp"
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 #include <functional>
 
 // ─── Aggregate kinds ──────────────────────────────────────────────────────────
-enum class AggKind { Sum, CountStar, Count, Min, Max, Avg };
+enum class AggKind { Sum, CountStar, Count, CountDistinct, Min, Max, Avg };
 
 // ─── RuntimeAggTable ─────────────────────────────────────────────────────────
 // Runtime aggregate hash table — called from JIT via Call IR instructions.
@@ -25,6 +26,10 @@ struct RuntimeAggTable {
     std::unordered_map<uint64_t, std::vector<size_t>> index;
     std::vector<Entry> entries;
 
+    // Per-slot distinct value sets: accSlot → entryIdx → set of seen values.
+    // Used only for CountDistinct accumulators.
+    std::unordered_map<int, std::unordered_map<size_t, std::unordered_set<int64_t>>> distSets;
+
     int numKeys  = 0;
     int numAccs  = 0;  // total physical accumulator slots
 
@@ -36,8 +41,9 @@ struct RuntimeAggTable {
     std::vector<AccSpec> accSpecs;  // one per logical aggregate
 
     void initAcc(Entry& e, int specIdx) const;
-    void updateAcc(Entry& e, int specIdx, int64_t v) const;
-    int64_t finalizeAcc(const Entry& e, int specIdx) const;
+    // entryIdx is the index into `entries` — needed for CountDistinct's distSets.
+    void updateAcc(Entry& e, size_t entryIdx, int specIdx, int64_t v);
+    int64_t finalizeAcc(const Entry& e, size_t entryIdx, int specIdx) const;
 
     // Proxy functions called from JIT code (fixed arity trampolines)
     static void upsert(RuntimeAggTable* tbl, uint64_t hash,
