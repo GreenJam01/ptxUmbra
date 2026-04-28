@@ -24,6 +24,7 @@ enum class ExprKind {
     Case,           // CASE WHEN cond THEN result ... [ELSE default] END
     Like,           // col LIKE 'pattern' / col NOT LIKE 'pattern'
     ScalarSubquery, // (SELECT scalar_expr FROM ...)
+    Substring,      // SUBSTRING(col FROM n FOR m)
 };
 
 enum class BinOpKind {
@@ -93,6 +94,20 @@ struct ScalarSubqExpr {
     std::unique_ptr<SelectStmt> stmt;
 };
 
+// ─── SUBSTRING(col FROM n FOR m) ─────────────────────────────────────────────
+struct SubstringExpr {
+    std::unique_ptr<Expr> value; // the source string expression
+    int64_t from1;               // 1-based start index (FROM clause)
+    int64_t len;                 // number of characters (FOR clause)
+};
+
+// ─── LEFT OUTER JOIN definition ───────────────────────────────────────────────
+// Stores a single LEFT JOIN clause parsed from "... LEFT [OUTER] JOIN t ON cond"
+struct LeftJoinDef {
+    TableRef               rightTable;
+    std::unique_ptr<Expr>  onExpr;     // the ON condition
+};
+
 struct BinOpExpr {
     BinOpKind op;
     std::unique_ptr<Expr> left;
@@ -139,6 +154,7 @@ struct Expr {
     std::unique_ptr<CaseExpr>     caseExpr;
     std::unique_ptr<LikeExpr>     likeExpr;
     std::unique_ptr<ScalarSubqExpr> scalarSubq;
+    std::unique_ptr<SubstringExpr>  substringExpr;
 };
 
 // ─── Order by item ────────────────────────────────────────────────────────────
@@ -160,11 +176,14 @@ struct SelectStmt {
     bool                              distinct = false;
     std::vector<SelectItem>           selectList;
     std::vector<TableRef>             fromList;
+    std::vector<LeftJoinDef>          leftJoinList; // explicit LEFT [OUTER] JOIN clauses
     std::unique_ptr<Expr>             whereExpr;  // may be null (no WHERE)
     std::vector<std::unique_ptr<Expr>> groupByList;
     std::unique_ptr<Expr>             havingExpr;
     std::vector<OrderByItem>          orderByList;
     int64_t                           limit = -1; // -1 = no limit
+    // WITH clause CTEs (pre-materialized before the main query)
+    std::vector<std::pair<std::string, std::unique_ptr<SelectStmt>>> cteList;
 };
 
 // ─── Helpers for building Expr nodes ─────────────────────────────────────────

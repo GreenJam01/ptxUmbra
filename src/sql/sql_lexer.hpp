@@ -37,6 +37,13 @@ enum class TokenKind {
     KW_THEN,
     KW_ELSE,
     KW_END,
+    KW_LEFT,
+    KW_OUTER,
+    KW_JOIN,
+    KW_ON,
+    KW_WITH,
+    KW_SUBSTRING,
+    KW_FOR,
 
     // Identifiers and literals
     IDENT,       // table/column names

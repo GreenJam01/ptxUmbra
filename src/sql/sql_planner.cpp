@@ -109,6 +109,9 @@ void QueryPlanner::collectAggFuncs(const Expr* e,
     case ExprKind::Like:
         collectAggFuncs(e->likeExpr->value.get(), out);
         return;
+    case ExprKind::Substring:
+        collectAggFuncs(e->substringExpr->value.get(), out);
+        return;
     default:
         return;
     }
@@ -160,6 +163,9 @@ void QueryPlanner::collectAliases(const Expr* e, std::vector<std::string>& out) 
         break;
     case ExprKind::Like:
         collectAliases(e->likeExpr->value.get(), out);
+        break;
+    case ExprKind::Substring:
+        collectAliases(e->substringExpr->value.get(), out);
         break;
     default:
         break;
@@ -404,6 +410,29 @@ SQLValue QueryPlanner::evalExpr(const Expr* e, ConsumerScope& scope) {
         if (le->negated)
             acc = ctx.codegen.emitUnary(Opcode::LNot, IRType::Bool, acc);
         return {acc, NullRef, SQLType::Bool, &ctx.codegen};
+    }
+
+    case ExprKind::Substring: {
+        // SUBSTRING(val FROM n FOR m) — calls rtSubstring at JIT time via a proxy.
+        const SubstringExpr* se = e->substringExpr.get();
+        SQLValue baseVal = evalExpr(se->value.get(), scope);
+        using SubstringFn = int64_t(*)(SQLCatalog*, int64_t, int64_t, int64_t);
+        static SubstringFn substringFn = [](SQLCatalog* cat, int64_t hv,
+                                             int64_t from1, int64_t len) -> int64_t {
+            std::string orig = cat->lookupString(hv);
+            size_t from0 = (from1 > 0) ? (size_t)(from1 - 1) : 0;
+            if (from0 >= orig.size()) return cat->internString("");
+            return cat->internString(orig.substr(from0, (size_t)len));
+        };
+        IRValueRef catPtr  = ctx.codegen.prog.addConstInt(
+            reinterpret_cast<int64_t>(&catalog), IRType::Ptr);
+        IRValueRef from1C  = ctx.codegen.prog.addConstInt(se->from1, IRType::Int64);
+        IRValueRef lenC    = ctx.codegen.prog.addConstInt(se->len,   IRType::Int64);
+        IRValueRef result  = ctx.codegen.prog.addCall(
+            IRType::Int64,
+            reinterpret_cast<uint64_t>(substringFn),
+            {catPtr, baseVal.valueRef, from1C, lenC});
+        return {result, NullRef, SQLType::Varchar, &ctx.codegen};
     }
 
     case ExprKind::Case: {
@@ -713,6 +742,8 @@ PlanResult QueryPlanner::plan(const SelectStmt& stmt) {
                     gatherUnqualified(e->between->value.get());
                 } else if (e->kind == ExprKind::Like) {
                     gatherUnqualified(e->likeExpr->value.get());
+                } else if (e->kind == ExprKind::Substring) {
+                    gatherUnqualified(e->substringExpr->value.get());
                 }
             };
             gatherUnqualified(c);
@@ -826,6 +857,127 @@ PlanResult QueryPlanner::plan(const SelectStmt& stmt) {
         planRoot = buildExistsSemijoin(*ec.sub, ec.negated, planRoot);
     }
 
+    // ── Phase 3.6: LEFT OUTER JOINs ───────────────────────────────────────────
+    // Each LeftJoinDef specifies: rightTable, onExpr (equi-join keys + right-side filters)
+    // We classify the ON conjuncts:
+    //   equi col_left = col_right  → join keys (left=probe, right=build)
+    //   right-only predicates      → pushed onto build scan as local filter
+    //   left-only / mixed          → post-join filter (applied to LOJ output)
+    for (auto& lj : stmt.leftJoinList) {
+        const std::string& rName  = lj.rightTable.tableName;
+        const std::string& rAlias = lj.rightTable.alias;
+        const InMemoryTable* rTbl = catalog.lookup(rName);
+        auto* rScan = new ScanTranslator(ctx, rTbl);
+        scans[rAlias] = rScan;
+        aliasTables[rAlias] = rTbl;
+
+        // Parse ON condition conjuncts
+        std::vector<const Expr*> onConj;
+        flattenAnd(lj.onExpr.get(), onConj);
+
+        IUSet leftKeys, rightKeys;
+        std::vector<const Expr*> buildFilters; // right-side-only filters
+        std::vector<const Expr*> postLJFilters; // mixed / left-only filters
+
+        for (const Expr* c : onConj) {
+            // Equi-join key: col_left = col_right
+            if (c->kind == ExprKind::BinOp &&
+                c->binOp->op == BinOpKind::Eq &&
+                c->binOp->left->kind  == ExprKind::ColumnRef &&
+                c->binOp->right->kind == ExprKind::ColumnRef) {
+                const ColumnRef& lcr = c->binOp->left->colRef;
+                const ColumnRef& rcr = c->binOp->right->colRef;
+                // Resolve aliases (one side should be rAlias, other side left/probe)
+                std::string la, ra;
+                try { la = lcr.tableAlias.empty() ? resolveAlias(lcr) : lcr.tableAlias; } catch (...) {}
+                try { ra = rcr.tableAlias.empty() ? resolveAlias(rcr) : rcr.tableAlias; } catch (...) {}
+                if (la == rAlias && ra != rAlias) {
+                    // left expression is actually the right (build) side
+                    rightKeys.push_back(rScan->getIU(lcr.colName));
+                    leftKeys.push_back(scans.count(ra) ? scans[ra]->getIU(rcr.colName)
+                                                        : planRoot->outputIUs[0]);
+                } else if (ra == rAlias && la != rAlias) {
+                    leftKeys.push_back(scans.count(la) ? scans[la]->getIU(lcr.colName)
+                                                       : planRoot->outputIUs[0]);
+                    rightKeys.push_back(rScan->getIU(rcr.colName));
+                } else {
+                    postLJFilters.push_back(c);
+                }
+                continue;
+            }
+            // Classify by aliases referenced
+            std::vector<std::string> conjAl = conjunctAliases(c);
+            // Resolve unqualified refs
+            std::function<void(const Expr*)> gatherUq2 = [&](const Expr* ex) {
+                if (!ex) return;
+                if (ex->kind == ExprKind::ColumnRef && ex->colRef.tableAlias.empty()) {
+                    std::string a2;
+                    try { a2 = resolveAlias(ex->colRef); } catch (...) {}
+                    if (!a2.empty()) {
+                        bool dup = false;
+                        for (auto& x : conjAl) if (x == a2) { dup = true; break; }
+                        if (!dup) conjAl.push_back(a2);
+                    }
+                } else if (ex->kind == ExprKind::BinOp) {
+                    gatherUq2(ex->binOp->left.get());
+                    gatherUq2(ex->binOp->right.get());
+                } else if (ex->kind == ExprKind::Like) {
+                    gatherUq2(ex->likeExpr->value.get());
+                } else if (ex->kind == ExprKind::Substring) {
+                    gatherUq2(ex->substringExpr->value.get());
+                }
+            };
+            gatherUq2(c);
+            bool onlyRight = (conjAl.size() == 1 && conjAl[0] == rAlias);
+            if (onlyRight) {
+                buildFilters.push_back(c);
+            } else {
+                postLJFilters.push_back(c);
+            }
+        }
+
+        // Apply right-side-only filters as a SelectTranslator on the build scan
+        OperatorTranslator* buildOp = rScan;
+        if (!buildFilters.empty()) {
+            auto bf = buildFilters;
+            buildOp = new SelectTranslator(ctx, rScan,
+                [this, bf](ConsumerScope& scope) -> SQLValue {
+                    SQLValue r = evalExpr(bf[0], scope);
+                    for (size_t i = 1; i < bf.size(); ++i) {
+                        Bool b = r.asBool() && evalExpr(bf[i], scope).asBool();
+                        r = {b.ref, NullRef, SQLType::Bool, &ctx.codegen};
+                    }
+                    return r;
+                });
+        }
+
+        // Resolve probe-side keys: look up from the IU already in the output
+        // For keys that weren't from a named alias scan, find via output IUs
+        IUSet resolvedLeftKeys;
+        for (size_t ki = 0; ki < leftKeys.size(); ++ki) {
+            resolvedLeftKeys.push_back(leftKeys[ki]);
+        }
+
+        planRoot = new HashJoinTranslator(ctx,
+            buildOp, planRoot,
+            rightKeys, resolvedLeftKeys,
+            JoinType::LeftOuter);
+
+        // Apply any post-left-join filters
+        if (!postLJFilters.empty()) {
+            auto pljf = postLJFilters;
+            planRoot = new SelectTranslator(ctx, planRoot,
+                [this, pljf](ConsumerScope& scope) -> SQLValue {
+                    SQLValue r = evalExpr(pljf[0], scope);
+                    for (size_t i = 1; i < pljf.size(); ++i) {
+                        Bool b = r.asBool() && evalExpr(pljf[i], scope).asBool();
+                        r = {b.ref, NullRef, SQLType::Bool, &ctx.codegen};
+                    }
+                    return r;
+                });
+        }
+    }
+
     // ── Phase 3.5: GROUP BY / Aggregate planning ──────────────────────────────
     std::vector<const AggFuncExpr*> allAggFuncs;
     for (const SelectItem& item : stmt.selectList)
@@ -859,6 +1011,7 @@ PlanResult QueryPlanner::plan(const SelectStmt& stmt) {
                 return SQLType::Double;
             return SQLType::Integer;
         }
+        if (ex->kind == ExprKind::Substring) return SQLType::Varchar;
         return SQLType::Integer;
     };
 

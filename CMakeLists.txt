@@ -19,6 +19,7 @@ set(CORE_SRCS
     src/operators/scan_translator.cpp
     src/operators/select_translator.cpp
     src/operators/hash_join_translator.cpp
+    src/operators/aggregate_translator.cpp
     src/backend/flying_start.cpp
     src/sql/sql_lexer.cpp
     src/sql/sql_parser.cpp

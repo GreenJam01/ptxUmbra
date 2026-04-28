@@ -59,8 +59,12 @@ void RuntimeAggTable::updateAcc(Entry& e, size_t entryIdx, int specIdx, int64_t 
             e.accs[slot] += v;
         break;
     case AggKind::CountStar:
-    case AggKind::Count:
         e.accs[slot]++;
+        break;
+    case AggKind::Count:
+        // Skip null-sentinel values (INT64_MIN = unmatched row from LEFT OUTER JOIN)
+        if (v != std::numeric_limits<int64_t>::min())
+            e.accs[slot]++;
         break;
     case AggKind::CountDistinct:
         // Insert into the per-group distinct set; duplicate inserts are no-ops.

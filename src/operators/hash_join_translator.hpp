@@ -57,7 +57,7 @@ struct RuntimeHashTable {
 };
 
 // Join type for hash join: inner join or semijoin variants.
-enum class JoinType { Inner, LeftSemi, LeftAntiSemi };
+enum class JoinType { Inner, LeftSemi, LeftAntiSemi, LeftOuter };
 
 class HashJoinTranslator : public OperatorTranslator {
     OperatorTranslator* buildSide;

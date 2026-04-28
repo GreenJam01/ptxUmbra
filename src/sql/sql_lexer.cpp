@@ -35,12 +35,19 @@ static TokenKind lookupKeyword(const std::string& upper) {
     if (upper == "AVG")      return TokenKind::KW_AVG;
     if (upper == "MIN")      return TokenKind::KW_MIN;
     if (upper == "MAX")      return TokenKind::KW_MAX;
-    if (upper == "EXISTS")   return TokenKind::KW_EXISTS;
-    if (upper == "CASE")     return TokenKind::KW_CASE;
-    if (upper == "WHEN")     return TokenKind::KW_WHEN;
-    if (upper == "THEN")     return TokenKind::KW_THEN;
-    if (upper == "ELSE")     return TokenKind::KW_ELSE;
-    if (upper == "END")      return TokenKind::KW_END;
+    if (upper == "EXISTS")    return TokenKind::KW_EXISTS;
+    if (upper == "CASE")      return TokenKind::KW_CASE;
+    if (upper == "WHEN")      return TokenKind::KW_WHEN;
+    if (upper == "THEN")      return TokenKind::KW_THEN;
+    if (upper == "ELSE")      return TokenKind::KW_ELSE;
+    if (upper == "END")       return TokenKind::KW_END;
+    if (upper == "LEFT")      return TokenKind::KW_LEFT;
+    if (upper == "OUTER")     return TokenKind::KW_OUTER;
+    if (upper == "JOIN")      return TokenKind::KW_JOIN;
+    if (upper == "ON")        return TokenKind::KW_ON;
+    if (upper == "WITH")      return TokenKind::KW_WITH;
+    if (upper == "SUBSTRING") return TokenKind::KW_SUBSTRING;
+    if (upper == "FOR")       return TokenKind::KW_FOR;
     return TokenKind::IDENT;
 }
 

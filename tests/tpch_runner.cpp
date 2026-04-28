@@ -384,7 +384,19 @@ group by l_shipmode
 order by l_shipmode
 )", tables);
 
-    std::cout << "=== Q13: Customer Distribution ===\n  SKIP: requires LEFT JOIN + derived table\n\n";
+    std::cout << "=== Q13: Customer Distribution ===\n";
+    runTpchQuery("Q13: Customer Distribution", R"(
+select c_count, count(*) as custdist
+from (
+    select c_custkey, count(o_orderkey) as c_count
+    from customer left outer join orders
+        on c_custkey = o_custkey
+        and o_comment not like '%special%requests%'
+    group by c_custkey
+) c_orders
+group by c_count
+order by custdist desc, c_count desc
+)", tables);
 
     // Q14: Promotion Effect
     runTpchQuery("Q14: Promotion Effect", R"(
@@ -396,21 +408,19 @@ where l_partkey = p_partkey
   and l_shipdate < 19951001
 )", tables);
 
-    // Q15: Top Supplier (reformulated without CREATE VIEW using derived tables)
+    // Q15: Top Supplier — using WITH (CTE) for revenue0
     runTpchQuery("Q15: Top Supplier", R"(
+with revenue0 as (
+    select l_suppkey as supplier_no,
+           sum(l_extendedprice * (1 - l_discount)) as total_revenue
+    from lineitem
+    where l_shipdate >= 19960101 and l_shipdate < 19960401
+    group by l_suppkey
+)
 select s_suppkey, s_name, s_address, s_phone, total_revenue
-from supplier,
-     (select l_suppkey as supplier_no,
-             sum(l_extendedprice * (1 - l_discount)) as total_revenue
-      from lineitem
-      where l_shipdate >= 19960101 and l_shipdate < 19960401
-      group by l_suppkey) revenue0
+from supplier, revenue0
 where s_suppkey = revenue0.supplier_no
-  and total_revenue = (select max(total_revenue)
-                       from (select sum(l_extendedprice * (1 - l_discount)) as total_revenue
-                             from lineitem
-                             where l_shipdate >= 19960101 and l_shipdate < 19960401
-                             group by l_suppkey) r2)
+  and total_revenue = (select max(total_revenue) from revenue0)
 order by s_suppkey
 )", tables);
 
@@ -522,7 +532,20 @@ group by s_name
 order by numwait desc, s_name
 limit 100
 )", tables);
-    std::cout << "=== Q22: Global Sales Opportunity ===\n  SKIP: requires SUBSTRING + derived table\n\n";
+    runTpchQuery("Q22: Global Sales Opportunity", R"(
+select cntrycode, count(*) as numcust, sum(c_acctbal) as totacctbal
+from (
+    select substring(c_phone from 1 for 2) as cntrycode, c_acctbal
+    from customer
+    where substring(c_phone from 1 for 2) in ('13','31','23','29','30','18','17')
+      and c_acctbal > (select avg(c_acctbal) from customer
+                       where c_acctbal > 0
+                       and substring(c_phone from 1 for 2) in ('13','31','23','29','30','18','17'))
+      and not exists (select * from orders where o_custkey = c_custkey)
+) custsale
+group by cntrycode
+order by cntrycode
+)", tables);
 
     return 0;
 }

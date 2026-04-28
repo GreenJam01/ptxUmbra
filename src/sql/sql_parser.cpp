@@ -40,9 +40,21 @@ public:
     }
 
     SelectStmt parseSelectCore(bool topLevel) {
-        expect(TokenKind::KW_SELECT, "Expected SELECT");
-
         SelectStmt stmt;
+
+        // Optional WITH clause (CTEs): WITH name AS (SELECT ...) [, name AS (...)]
+        if (tryConsume(TokenKind::KW_WITH)) {
+            do {
+                std::string cteName = expect(TokenKind::IDENT, "Expected CTE name").text;
+                expect(TokenKind::KW_AS,    "Expected AS after CTE name");
+                expect(TokenKind::LPAREN,   "Expected '(' before CTE query");
+                auto cteSub = std::make_unique<SelectStmt>(parseSelectCore(/*topLevel=*/false));
+                expect(TokenKind::RPAREN,   "Expected ')' after CTE query");
+                stmt.cteList.push_back({cteName, std::move(cteSub)});
+            } while (tryConsume(TokenKind::COMMA));
+        }
+
+        expect(TokenKind::KW_SELECT, "Expected SELECT");
 
         // Optional DISTINCT
         stmt.distinct = tryConsume(TokenKind::KW_DISTINCT);
@@ -52,7 +64,7 @@ public:
 
         // FROM
         expect(TokenKind::KW_FROM, "Expected FROM");
-        stmt.fromList = parseFromList();
+        stmt.fromList = parseFromList(stmt.leftJoinList);
 
         // Optional WHERE
         if (tryConsume(TokenKind::KW_WHERE)) {
@@ -132,41 +144,66 @@ private:
 
     // ── FROM list: tableName [alias] (, tableName [alias])* ──────────────────
     // Also handles derived tables: (SELECT ...) alias
-    std::vector<TableRef> parseFromList() {
+    // Also handles explicit JOIN syntax: LEFT [OUTER] JOIN table ON cond
+    // Left join definitions are stored in `leftJoins` (passed by reference).
+    std::vector<TableRef> parseFromList(std::vector<LeftJoinDef>& leftJoins) {
         std::vector<TableRef> refs;
 
-        do {
-            TableRef ref;
-            if (at(TokenKind::LPAREN)) {
-                // Could be a derived table: (SELECT ...)
-                consume();
-                if (at(TokenKind::KW_SELECT)) {
-                    // Derived table subquery
-                    auto sub = std::make_unique<SelectStmt>(parseSelectCore(/*topLevel=*/false));
-                    expect(TokenKind::RPAREN, "Expected ')' after derived table");
-                    // Require alias
-                    if (!at(TokenKind::IDENT))
-                        throw std::runtime_error("Derived table requires an alias");
-                    std::string alias = consume().text;
-                    ref.alias     = alias;
-                    ref.tableName = alias;
-                    ref.subquery  = std::move(sub);
-                } else {
-                    throw std::runtime_error("Expected SELECT after '(' in FROM list");
-                }
-            } else {
-                ref.tableName = expect(TokenKind::IDENT, "Expected table name").text;
-                // Optional alias (no AS keyword — just IDENT after table name)
-                if (at(TokenKind::IDENT)) {
-                    ref.alias = consume().text;
-                } else {
-                    ref.alias = ref.tableName;
-                }
-            }
-            refs.push_back(std::move(ref));
-        } while (tryConsume(TokenKind::COMMA));
+        // Parse first table ref
+        refs.push_back(parseTableRef());
+
+        // Check for explicit LEFT [OUTER] JOIN clauses (may chain after the first table)
+        while (at(TokenKind::KW_LEFT)) {
+            consume();                                   // LEFT
+            tryConsume(TokenKind::KW_OUTER);             // optional OUTER
+            expect(TokenKind::KW_JOIN, "Expected JOIN after LEFT [OUTER]");
+            TableRef rightRef = parseTableRef();
+            expect(TokenKind::KW_ON, "Expected ON after JOIN table reference");
+            auto onExpr = parseOrExpr();
+            LeftJoinDef lj;
+            lj.rightTable = std::move(rightRef);
+            lj.onExpr     = std::move(onExpr);
+            leftJoins.push_back(std::move(lj));
+        }
+
+        // Comma-separated additional tables (implicit cross/inner joins via WHERE)
+        while (tryConsume(TokenKind::COMMA)) {
+            refs.push_back(parseTableRef());
+        }
 
         return refs;
+    }
+
+    // Parse a single table reference: (SELECT ...) alias  |  name [alias]
+    TableRef parseTableRef() {
+        TableRef ref;
+        if (at(TokenKind::LPAREN)) {
+            // Could be a derived table: (SELECT ...)
+            consume();
+            if (at(TokenKind::KW_SELECT)) {
+                // Derived table subquery
+                auto sub = std::make_unique<SelectStmt>(parseSelectCore(/*topLevel=*/false));
+                expect(TokenKind::RPAREN, "Expected ')' after derived table");
+                // Require alias
+                if (!at(TokenKind::IDENT))
+                    throw std::runtime_error("Derived table requires an alias");
+                std::string alias = consume().text;
+                ref.alias     = alias;
+                ref.tableName = alias;
+                ref.subquery  = std::move(sub);
+            } else {
+                throw std::runtime_error("Expected SELECT after '(' in FROM list");
+            }
+        } else {
+            ref.tableName = expect(TokenKind::IDENT, "Expected table name").text;
+            // Optional alias (no AS keyword — just IDENT after table name)
+            if (at(TokenKind::IDENT)) {
+                ref.alias = consume().text;
+            } else {
+                ref.alias = ref.tableName;
+            }
+        }
+        return ref;
     }
 
     // ── Expression grammar ────────────────────────────────────────────────────
@@ -454,6 +491,31 @@ private:
             return e;
         }
 
+
+        // SUBSTRING(expr FROM n FOR m) — e.g. SUBSTRING(c_phone FROM 1 FOR 2)
+        if (at(TokenKind::KW_SUBSTRING)) {
+            consume();
+            expect(TokenKind::LPAREN, "Expected '(' after SUBSTRING");
+            auto val = parseOrExpr();
+            expect(TokenKind::KW_FROM, "Expected FROM in SUBSTRING");
+            int64_t from1 = 1;
+            if (at(TokenKind::INT_LIT)) {
+                from1 = consume().intVal;
+            }
+            expect(TokenKind::KW_FOR, "Expected FOR in SUBSTRING");
+            int64_t len = 0;
+            if (at(TokenKind::INT_LIT)) {
+                len = consume().intVal;
+            }
+            expect(TokenKind::RPAREN, "Expected ')' after SUBSTRING");
+            auto e = std::make_unique<Expr>();
+            e->kind           = ExprKind::Substring;
+            e->substringExpr  = std::make_unique<SubstringExpr>();
+            e->substringExpr->value = std::move(val);
+            e->substringExpr->from1 = from1;
+            e->substringExpr->len   = len;
+            return e;
+        }
 
         // Aggregate functions
         if (at(TokenKind::KW_SUM) || at(TokenKind::KW_COUNT) ||
