@@ -1,6 +1,7 @@
 // hash_join_translator.cpp
 #include "hash_join_translator.hpp"
 #include <algorithm>
+#include <limits>
 
 // ─── RuntimeHashTable implementation (precompiled, called via proxy) ───────────
 
@@ -63,7 +64,7 @@ HashJoinTranslator::HashJoinTranslator(CompilationContext& ctx,
       joinType(jt),
       semiFilterBuildIU(sfBuildIU), semiFilterProbeIU(sfProbeIU)
 {
-    if (joinType == JoinType::Inner) {
+    if (joinType == JoinType::Inner || joinType == JoinType::LeftOuter) {
         // Build payload IUs = all non-key build IUs
         for (IU* iu : buildSide->outputIUs) {
             bool isKey = false;
@@ -226,7 +227,7 @@ void HashJoinTranslator::consumeProbeSide(ConsumerScope& scope) {
         {matchesPtr});
 
     // ── Semijoin: check existence condition, then conditionally call parent ──
-    if (joinType != JoinType::Inner) {
+    if (joinType == JoinType::LeftSemi || joinType == JoinType::LeftAntiSemi) {
         IRValueRef zero = prog.addConstInt(0, IRType::Int64);
 
         IRValueRef cond;
@@ -268,6 +269,103 @@ void HashJoinTranslator::consumeProbeSide(ConsumerScope& scope) {
         prog.addBranch(exitBlk);
 
         prog.setInsertionPoint(prog.currentFnIdx, exitBlk);
+        return;
+    }
+
+    // ── Left outer join: unconditional entry into match loop, post-loop null-extend ──
+    //
+    // Using an UNCONDITIONAL branch from the probe block into the loop header
+    // (same as inner join) avoids an AsmJIT RA bug where a conditional-branch
+    // dual-successor prevents matchesPtr/totalMatches from being kept live on
+    // the taken edge when the loop body contains function calls (e.g. aggregate
+    // upsert).  A post-loop "check" block decides null-extension instead.
+    if (joinType == JoinType::LeftOuter) {
+        IRValueRef zero = prog.addConstInt(0, IRType::Int64);
+        IRValueRef one  = prog.addConstInt(1, IRType::Int64);
+
+        // Allocate in natural forward-layout order for cleaner RA.
+        uint32_t loHeaderBlk = prog.addBlock("loj_inner_header");
+        uint32_t loBodyBlk   = prog.addBlock("loj_inner_body");
+        uint32_t loCheckBlk  = prog.addBlock("loj_check");
+        uint32_t nullExtBlk  = prog.addBlock("loj_null_ext");
+        uint32_t loExitBlk   = prog.addBlock("loj_exit");
+
+        // Capture probe block BEFORE the branch terminates it.
+        uint32_t entryBlk = prog.currentBlkIdx;
+        // Unconditional entry — mirrors the inner-join pattern exactly.
+        prog.addBranch(loHeaderBlk);
+
+        // ── Inner match loop ──────────────────────────────────────────────
+        using MatchAtFn = HTEntry*(*)(RuntimeHashTable*, int64_t);
+        static MatchAtFn matchAtFn2 = [](RuntimeHashTable* ht, int64_t idx) -> HTEntry* {
+            return RuntimeHashTable::matchAt(ht, idx);
+        };
+
+        prog.setInsertionPoint(prog.currentFnIdx, loHeaderBlk);
+        IRValueRef idxPhi2  = prog.addPhi(IRType::Int64, {{zero, entryBlk}, {NullRef, 0}});
+        IRValueRef hasMore2 = prog.addBinary(Opcode::CmpLt, IRType::Bool, idxPhi2, totalMatches);
+        prog.addCondBranch(hasMore2, loBodyBlk, loCheckBlk);
+
+        prog.setInsertionPoint(prog.currentFnIdx, loBodyBlk);
+        IRValueRef entryPtr2 = prog.addCall(
+            IRType::Ptr,
+            reinterpret_cast<uint64_t>(matchAtFn2),
+            {matchesPtr, idxPhi2});
+
+        using GetPayloadFn2 = int64_t(*)(HTEntry*, int32_t);
+        static GetPayloadFn2 getPayloadFn2 = [](HTEntry* e, int32_t i) -> int64_t {
+            return e->payloadData[i];
+        };
+        using GetKeyFn2 = int64_t(*)(HTEntry*, int32_t);
+        static GetKeyFn2 getKeyFn2 = [](HTEntry* e, int32_t i) -> int64_t {
+            return e->keyData[i];
+        };
+
+        ConsumerScope innerScope;
+        innerScope.mergeFrom(scope);
+        for (size_t i = 0; i < buildKeys.size(); ++i) {
+            IRValueRef idxC = prog.addConstInt((int64_t)i, IRType::Int32);
+            IRValueRef kv = prog.addCall(IRType::Int64,
+                reinterpret_cast<uint64_t>(getKeyFn2), {entryPtr2, idxC});
+            innerScope.bind(buildKeys[i], makeNonNullSQLValue(kv, buildKeys[i]->type, cg));
+        }
+        for (size_t i = 0; i < buildPayloadIUs.size(); ++i) {
+            IRValueRef idxC = prog.addConstInt((int64_t)i, IRType::Int32);
+            IRValueRef pv = prog.addCall(IRType::Int64,
+                reinterpret_cast<uint64_t>(getPayloadFn2), {entryPtr2, idxC});
+            innerScope.bind(buildPayloadIUs[i],
+                makeNonNullSQLValue(pv, buildPayloadIUs[i]->type, cg));
+        }
+        if (parent) parent->consume(innerScope, this);
+
+        IRValueRef idxNext2 = prog.addBinary(Opcode::Add, IRType::Int64, idxPhi2, one);
+        uint32_t backEdge = prog.currentBlkIdx;
+        prog.patchPhiEntry(idxPhi2, 1, idxNext2, backEdge);
+        prog.addBranch(loHeaderBlk);
+
+        // ── Post-loop: null-extend if probe row had no matches ───────────
+        // At loop exit idxPhi2 == totalMatches; idxPhi2 == 0 iff no matches.
+        prog.setInsertionPoint(prog.currentFnIdx, loCheckBlk);
+        IRValueRef zero2     = prog.addConstInt(0, IRType::Int64);
+        IRValueRef isNoMatch = prog.addBinary(Opcode::CmpEq, IRType::Bool, idxPhi2, zero2);
+        prog.addCondBranch(isNoMatch, nullExtBlk, loExitBlk);
+
+        // ── Null-extension ────────────────────────────────────────────────
+        prog.setInsertionPoint(prog.currentFnIdx, nullExtBlk);
+        IRValueRef nullVal = prog.addConstInt(
+            std::numeric_limits<int64_t>::min(), IRType::Int64);
+        ConsumerScope nullScope;
+        nullScope.mergeFrom(scope);
+        for (IU* iu : buildKeys) {
+            nullScope.bind(iu, makeNonNullSQLValue(nullVal, iu->type, cg));
+        }
+        for (IU* iu : buildPayloadIUs) {
+            nullScope.bind(iu, makeNonNullSQLValue(nullVal, iu->type, cg));
+        }
+        if (parent) parent->consume(nullScope, this);
+        prog.addBranch(loExitBlk);
+
+        prog.setInsertionPoint(prog.currentFnIdx, loExitBlk);
         return;
     }
 

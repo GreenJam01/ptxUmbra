@@ -155,6 +155,43 @@ static void resolveDerivedTables(SelectStmt& stmt, SQLCatalog& catalog,
                                  std::vector<std::unique_ptr<InMemoryTable>>& owned);
 static void resolveAllScalarSubqs(SelectStmt& stmt, SQLCatalog& catalog);
 
+// ─── resolveCTEs ─────────────────────────────────────────────────────────────
+// Execute each CTE in stmt.cteList, materialize results as InMemoryTable,
+// register in catalog (so subsequent CTEs and the main query can reference them).
+// Ownership is transferred to `cteOwned`; caller must keep these alive until
+// the main query completes, then deregister them.
+static void resolveCTEs(SelectStmt& stmt, SQLCatalog& catalog,
+                        std::vector<std::unique_ptr<InMemoryTable>>& cteOwned) {
+    for (auto& [cteName, cteSub] : stmt.cteList) {
+        // Resolve nested derived tables/scalar subqs within the CTE itself
+        std::vector<std::unique_ptr<InMemoryTable>> innerOwned;
+        resolveDerivedTables(*cteSub, catalog, innerOwned);
+        resolveAllScalarSubqs(*cteSub, catalog);
+
+        QueryResult qr = runQueryImpl(*cteSub, catalog, nullptr, nullptr);
+
+        auto tbl = std::make_unique<InMemoryTable>();
+        tbl->name        = cteName;
+        tbl->columnNames = qr.columnNames;
+        tbl->columnTypes = qr.columnTypes;
+        tbl->numRows     = qr.rows.size();
+        tbl->strings     = nullptr; // CTE values are pre-hashed
+
+        size_t nc = qr.columnNames.size();
+        tbl->columns.resize(nc);
+        for (size_t c = 0; c < nc; ++c) {
+            tbl->columns[c].resize(qr.rows.size());
+            for (size_t r = 0; r < qr.rows.size(); ++r)
+                tbl->columns[c][r] = qr.rows[r][c];
+        }
+
+        catalog.registerTable(tbl.get());
+        // Move inner-owned tables into cteOwned so they stay alive
+        for (auto& t : innerOwned) cteOwned.push_back(std::move(t));
+        cteOwned.push_back(std::move(tbl));
+    }
+}
+
 // ─── resolveDerivedTables ─────────────────────────────────────────────────────
 // Walk the FROM list. For each derived table (ref.subquery != null):
 //   1. Recursively resolve nested derived tables in the inner query.
@@ -253,6 +290,9 @@ static std::unique_ptr<Expr> resolveScalarSubqs(std::unique_ptr<Expr> e,
     case ExprKind::Like:
         resolveExprInPlace(e->likeExpr->value, catalog);
         break;
+    case ExprKind::Substring:
+        resolveExprInPlace(e->substringExpr->value, catalog);
+        break;
     default:
         break;
     }
@@ -278,6 +318,10 @@ static QueryResult runQueryImpl(SelectStmt& stmt, SQLCatalog& catalog,
                                 std::ostream* out) {
     std::ostream& o = out ? *out : std::cout;
 
+    // Resolve CTEs first (WITH clause): execute each CTE and register as a table.
+    std::vector<std::unique_ptr<InMemoryTable>> cteOwned;
+    resolveCTEs(stmt, catalog, cteOwned);
+
     // Resolve derived tables in FROM (depth-first, recursive).
     std::vector<std::unique_ptr<InMemoryTable>> derivedOwned;
     resolveDerivedTables(stmt, catalog, derivedOwned);
@@ -298,6 +342,9 @@ static QueryResult runQueryImpl(SelectStmt& stmt, SQLCatalog& catalog,
         if (planCleaned) return;
         std::unordered_set<OperatorTranslator*> seen;
         deleteOperatorTree(plan.root, seen);
+        // Unregister derived/CTE tables before their unique_ptrs are freed.
+        for (auto& t : derivedOwned) catalog.unregisterTable(t->name);
+        for (auto& t : cteOwned)     catalog.unregisterTable(t->name);
         planCleaned = true;
     };
     struct CleanupGuard {
