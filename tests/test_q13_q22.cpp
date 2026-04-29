@@ -60,7 +60,11 @@ static void runQ(const std::string& name, const std::string& sql,
 }
 
 int main(int argc, char* argv[]) {
-    std::string dataDir = (argc > 1) ? argv[1] : "/home/schuele/sf1";
+    if (argc < 2) {
+        std::cerr << "Usage: " << argv[0] << " <tpch-data-dir>\n";
+        return 1;
+    }
+    std::string dataDir = argv[1];
     std::cout << "Test Q13/Q15/Q22\nData: " << dataDir << "\n\n";
 
     struct Spec { std::string file, name; std::vector<std::string> cols; };
