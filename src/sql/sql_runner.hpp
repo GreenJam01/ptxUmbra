@@ -11,9 +11,10 @@
 
 // ─── Query result ─────────────────────────────────────────────────────────────
 struct QueryResult {
-    std::vector<std::string>           columnNames;
-    std::vector<std::vector<int64_t>>  rows;
-    std::vector<SQLType>               columnTypes;
+    std::vector<std::string>                    columnNames;
+    std::vector<std::vector<int64_t>>           rows;
+    std::vector<SQLType>                        columnTypes;
+    std::unordered_map<int64_t, std::string>    strings;  // runtime-generated strings (e.g. SUBSTRING)
 };
 
 // ─── EXPLAIN verbosity flags ──────────────────────────────────────────────────

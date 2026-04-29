@@ -21,7 +21,12 @@ class SQLCatalog {
     // Interned runtime strings (e.g. results of SUBSTRING at plan time)
     std::unordered_map<int64_t, std::string> runtimeStrings;
 
+
 public:
+    const std::unordered_map<int64_t, std::string>& getRuntimeStrings() const {
+        return runtimeStrings;
+    }
+
     void registerTable(const InMemoryTable* tbl) {
         tables[tbl->name] = tbl;
     }

@@ -80,6 +80,7 @@ static void runTpchQuery(const std::string& name, const std::string& sql,
         QueryResult qr = runQuery(sql, tables);
         auto t1 = std::chrono::steady_clock::now();
         double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        for (auto& [h, s] : qr.strings) { g_strings.strToId[s] = h; g_strings.idToStr[h] = s; }
         printResult(qr, ms);
     } catch (const std::exception& ex) {
         std::cout << "  ERROR: " << ex.what() << "\n\n";

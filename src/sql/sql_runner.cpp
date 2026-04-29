@@ -473,5 +473,7 @@ QueryResult runQuery(const std::string& sql,
         catalog.registerTable(tbl);
 
     SelectStmt stmt = parseSQL(sql);
-    return runQueryImpl(stmt, catalog, explain, out);
+    QueryResult qr = runQueryImpl(stmt, catalog, explain, out);
+    qr.strings = catalog.getRuntimeStrings();
+    return qr;
 }
