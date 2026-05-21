@@ -80,8 +80,7 @@ IRValueRef IRProgram::addRotateRight(IRValueRef val, uint32_t shift) {
     return emit(instr);
 }
 
-IRValueRef IRProgram::addGEP(IRValueRef base, int64_t byteOffset) {
-    if (byteOffset == 0) return base;  // trivial fold
+IRValueRef IRProgram::addGEP(IRValueRef base, IRValueRef byteOffset) {
     GEPInstr instr{Opcode::GEP, IRType::Ptr, base, byteOffset};
     return emit(instr);
 }
@@ -162,6 +161,14 @@ IRValueRef IRProgram::addCall(IRType resultType,
     return offset;
 }
 
+IRValueRef IRProgram::addThreadId() {
+    return emit(ThreadIdInstr{Opcode::ThreadId, IRType::Int64});
+}
+
+IRValueRef IRProgram::addAtomicAdd(IRValueRef ptr, IRValueRef val) {
+    return emit(AtomicAddInstr{Opcode::AtomicAdd, IRType::Int64, ptr, val});
+}
+
 // ─── Instruction size ──────────────────────────────────────────────────────────
 
 size_t IRProgram::instrSize(IRValueRef ref) const {
@@ -182,6 +189,8 @@ size_t IRProgram::instrSize(IRValueRef ref) const {
             const CallHeader* ch = reinterpret_cast<const CallHeader*>(h);
             return sizeof(CallHeader) + ch->numArgs * sizeof(IRValueRef);
         }
+        case Opcode::ThreadId:     return sizeof(ThreadIdInstr);
+        case Opcode::AtomicAdd:    return sizeof(AtomicAddInstr);
         // Binary instructions
         case Opcode::Add: case Opcode::Sub: case Opcode::Mul:
         case Opcode::Div: case Opcode::Rem: case Opcode::And:
@@ -343,11 +352,18 @@ void IRProgram::eliminateDeadCode() {
                     case Opcode::GEP: {
                         auto* gi = reinterpret_cast<const GEPInstr*>(h);
                         countUse(gi->base);
+                        countUse(gi->byteOffset);
                         break;
                     }
                     case Opcode::CondBranch: {
                         auto* ci = reinterpret_cast<const CondBranchInstr*>(h);
                         countUse(ci->cond);
+                        break;
+                    }
+                    case Opcode::AtomicAdd: {
+                        auto* ai = reinterpret_cast<const AtomicAddInstr*>(h);
+                        countUse(ai->ptr);
+                        countUse(ai->val);
                         break;
                     }
                     case Opcode::Return: {
@@ -389,6 +405,7 @@ void IRProgram::eliminateDeadCode() {
                             case Opcode::Return:
                             case Opcode::Store:
                             case Opcode::Call:
+                            case Opcode::AtomicAdd:
                                 return false;  // never remove
                             default:
                                 return useCounts.count(ref) == 0;

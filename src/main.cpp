@@ -12,6 +12,7 @@
 //   EXPLAIN SELECT ...           — show operator tree only
 //   EXPLAIN tt=1 SELECT ...      — + Umbra IR (Tidy Tuples layer)
 //   EXPLAIN fs=1 SELECT ...      — + Flying Start native assembly
+//   EXPLAIN ptx=1 SELECT ...     — + experimental LLVM/NVPTX diagnostics
 //   EXPLAIN tt=1 fs=1 SELECT ... — show all pipeline stages
 //   .load <file.csv> <tablename> — load CSV file as a table
 //   .tables                      — list available tables
@@ -191,6 +192,11 @@ static bool parseExplain(const std::string& rest, ExplainOptions& opts,
             s = s.substr(4);
             start = s.find_first_not_of(" \t");
             s = (start == std::string::npos) ? "" : s.substr(start);
+        } else if (s.size() >= 5 && s.substr(0, 5) == "ptx=1") {
+            opts.showPTX = true;
+            s = s.substr(5);
+            start = s.find_first_not_of(" \t");
+            s = (start == std::string::npos) ? "" : s.substr(start);
         } else {
             break;
         }
@@ -312,6 +318,7 @@ static void cmdHelp() {
     EXPLAIN SELECT ...           show operator tree (Tidy Tuples Layer 1)
     EXPLAIN tt=1 SELECT ...      + Umbra IR output (flat byte-array IR)
     EXPLAIN fs=1 SELECT ...      + Flying Start native assembly + stats
+    EXPLAIN ptx=1 SELECT ...     + experimental LLVM/NVPTX subset diagnostics
     EXPLAIN tt=1 fs=1 SELECT ... show all pipeline stages
 
   CSV commands:

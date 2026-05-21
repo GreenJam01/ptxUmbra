@@ -39,8 +39,9 @@ struct CodegenContext {
     IRValueRef emitConstBool(bool v) {
         return prog.addConstBool(v);
     }
-    IRValueRef emitGEP(IRValueRef base, int64_t offset) {
-        return prog.addGEP(base, offset);
+    IRValueRef emitGEP(IRValueRef base, int64_t offsetVal) {
+        IRValueRef offsetRef = prog.addConstInt(offsetVal, IRType::Int64);
+        return prog.addGEP(base, offsetRef);
     }
     IRValueRef emitLoad(IRType t, IRValueRef ptr) {
         return prog.addLoad(t, ptr);

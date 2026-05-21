@@ -18,6 +18,7 @@
 #include "../ir/umbra_ir.hpp"
 #include "../ir/ir_printer.hpp"
 #include "../backend/flying_start.hpp"
+#include "../backend/llvm_ptx_backend.hpp"
 
 #include <iostream>
 #include <iomanip>
@@ -52,37 +53,23 @@ struct PrintTranslator : OperatorTranslator {
         if (nCols > 16)
             throw std::runtime_error("SELECT list too wide (max 16 columns)");
 
-        IRValueRef selfPtr  = prog.addConstInt(
-            reinterpret_cast<int64_t>(this), IRType::Ptr);
-        IRValueRef nColsRef = prog.addConstInt(nCols, IRType::Int64);
+        IRValueRef outCountPtr = IRProgram::paramRef(prog.currentFnIdx, 3);
+        IRValueRef one = prog.addConstInt(1, IRType::Int64);
+        IRValueRef pos = prog.addAtomicAdd(outCountPtr, one);
 
-        std::vector<IRValueRef> callArgs = {selfPtr, nColsRef};
-        for (IU* iu : outputIUs)
-            callArgs.push_back(scope.get(iu).valueRef);
-        // Pad to exactly 16 value slots (trampoline has fixed arity).
-        while ((int)callArgs.size() < 2 + 16)
-            callArgs.push_back(prog.addConstInt(0, IRType::Int64));
+        IRValueRef outputColsArray = IRProgram::paramRef(prog.currentFnIdx, 1);
 
-        using TrampolineFn = void(*)(PrintTranslator*, int64_t,
-                                     int64_t, int64_t, int64_t, int64_t,
-                                     int64_t, int64_t, int64_t, int64_t,
-                                     int64_t, int64_t, int64_t, int64_t,
-                                     int64_t, int64_t, int64_t, int64_t);
-
-        static TrampolineFn trampoline =
-            [](PrintTranslator* self, int64_t nCols,
-               int64_t v0,  int64_t v1,  int64_t v2,  int64_t v3,
-               int64_t v4,  int64_t v5,  int64_t v6,  int64_t v7,
-               int64_t v8,  int64_t v9,  int64_t v10, int64_t v11,
-               int64_t v12, int64_t v13, int64_t v14, int64_t v15) {
-                int64_t vals[] = {v0,  v1,  v2,  v3,  v4,  v5,  v6,  v7,
-                                  v8,  v9,  v10, v11, v12, v13, v14, v15};
-                self->rows.emplace_back(vals, vals + nCols);
-            };
-
-        prog.addCall(IRType::Void,
-                     reinterpret_cast<uint64_t>(trampoline),
-                     callArgs);
+        for (int i = 0; i < nCols; ++i) {
+            // output_cols[i] is an array of size `num_rows`. output_cols is an array of ptrs.
+            // Let's assume output_cols is just a flat pointer array.
+            IRValueRef colPtrIndex = prog.addConstInt(i * 8, IRType::Int64);
+            IRValueRef colPtrPtr = prog.addGEP(outputColsArray, colPtrIndex);
+            IRValueRef colPtr = prog.addLoad(IRType::Ptr, colPtrPtr);
+            
+            IRValueRef offset = prog.addBinary(Opcode::Mul, IRType::Int64, pos, prog.addConstInt(8, IRType::Int64));
+            IRValueRef writePtr = prog.addGEP(colPtr, offset);
+            prog.addStore(writePtr, scope.get(outputIUs[i]).valueRef);
+        }
     }
 };
 
@@ -331,7 +318,6 @@ static QueryResult runQueryImpl(SelectStmt& stmt, SQLCatalog& catalog,
 
     // Create compilation context (owns the IRProgram).
     CompilationContext ctx;
-    ctx.program.beginFunction("sql_query", IRType::Void, {});
 
     // Plan → build OperatorTranslator tree (Tidy Tuples Layer 1).
     QueryPlanner planner(ctx, catalog);
@@ -365,12 +351,38 @@ static QueryResult runQueryImpl(SelectStmt& stmt, SQLCatalog& catalog,
         o << "\n";
     }
 
-    // Create PrintTranslator as the root consumer.
-    PrintTranslator printer(ctx, plan.outputIUs);
+    auto beginKernel = [&](const std::string& name) {
+        ctx.program.beginFunction(name, IRType::Void, {
+            {"input_cols", IRType::Ptr},
+            {"output_cols", IRType::Ptr},
+            {"num_rows", IRType::Int64},
+            {"out_count", IRType::Ptr}
+        });
+    };
 
-    // Trigger produce/consume — generates all Umbra IR.
-    plan.root->produce(&printer);
-    ctx.program.addReturn();
+    bool splitJoin = dynamic_cast<HashJoinTranslator*>(plan.root) != nullptr;
+
+    if (splitJoin) {
+        auto* join = static_cast<HashJoinTranslator*>(plan.root);
+
+        beginKernel("sql_query_build");
+        join->produceBuildKernel(nullptr);
+        ctx.program.addReturn();
+
+        beginKernel("sql_query_probe");
+        PrintTranslator printer(ctx, plan.outputIUs);
+        join->produceProbeKernel(&printer);
+        ctx.program.addReturn();
+    } else {
+        beginKernel("sql_query");
+
+        // Create PrintTranslator as the root consumer.
+        PrintTranslator printer(ctx, plan.outputIUs);
+
+        // Trigger produce/consume — generates all Umbra IR.
+        plan.root->produce(&printer);
+        ctx.program.addReturn();
+    }
 
     // Run DCE.
     size_t instrsBefore = 0;
@@ -394,36 +406,39 @@ static QueryResult runQueryImpl(SelectStmt& stmt, SQLCatalog& catalog,
         printIR(ctx.program, o);
     }
 
-    // Compile via Flying Start → real native machine code.
-    FlyingStartBackend backend;
-    FlyingStartBackend::QueryFn fn = backend.compile(
-        ctx.program, ctx.program.functions[0]);
+    // ── EXPLAIN: Experimental LLVM/PTX backend diagnostics ────────────────
+    if (explain && explain->showPTX) {
+        LlvmPtxBackend ptxBackend;
 
-    // ── EXPLAIN: Flying Start assembly ────────────────────────────────────
+        o << "\n── LLVM/PTX Backend Check  (Umbra IR → LLVM IR → PTX) ─────────\n";
+        o << "  Umbra IR structural check:\n";
+        for (const auto& fn : ctx.program.functions) {
+            o << "    function " << fn.name << "\n";
+            LlvmPtxCompileResult irResult = ptxBackend.compileUmbraIR(ctx.program, fn);
+            printLlvmPtxResult(irResult, o);
+        }
+
+    }
+
+    // Compile via PTX backend.
+    LlvmPtxBackend backend;
+    std::vector<LlvmPtxCompileResult> ptxResults;
+    ptxResults.reserve(ctx.program.functions.size());
+    for (const auto& fn : ctx.program.functions)
+        ptxResults.push_back(backend.compileUmbraIR(ctx.program, fn));
+
     if (explain && explain->showFS) {
-        o << "\n── Flying Start  (Umbra IR → native code via asmJIT) ───────────\n";
-        backend.dumpAssembly(o);
+        o << "\n── PTX Generated Code ───────────────────────────────────────────\n";
+        for (size_t i = 0; i < ctx.program.functions.size(); ++i) {
+            o << "\n  [kernel " << i << "] " << ctx.program.functions[i].name << "\n";
+            o << ptxResults[i].ptx << "\n";
+        }
     }
-
-    // If EXPLAIN mode: don't execute — return empty result.
-    if (explain) {
-        backend.release(fn);
-        QueryResult qr;
-        qr.columnNames = plan.columnNames;
-        for (const IU* iu : plan.outputIUs)
-            qr.columnTypes.push_back(iu->type);
-        cleanupPlan();
-        return qr;
-    }
-
-    // Execute the JIT-compiled function.
-    backend.execute(fn);
-    backend.release(fn);
 
     // Collect results.
     QueryResult qr;
     qr.columnNames = plan.columnNames;
-    qr.rows        = std::move(printer.rows);
+    // qr.rows = std::move(printer.rows); // Disabled for GPU POC
     for (const IU* iu : plan.outputIUs)
         qr.columnTypes.push_back(iu->type);
 

@@ -91,7 +91,7 @@ enum class Opcode : uint8_t {
     Store,        // (ptr, value) → void
 
     // Address arithmetic (lazy address calc)
-    GEP,          // GetElementPtr: (base_ptr, byte_offset_const) → ptr
+    GEP,          // GetElementPtr: (base_ptr, byte_offset_val) → ptr
 
     // Control flow
     Branch,       // unconditional: target block id
@@ -106,6 +106,10 @@ enum class Opcode : uint8_t {
 
     // DB-specific
     IsNull,       // unary Bool → Bool (identity for nullable propagation)
+
+    // SIMT / GPU
+    ThreadId,     // () -> Int64
+    AtomicAdd,    // (ptr, val) -> Int64
 };
 
 // ─── Instruction structs ──────────────────────────────────────────────────────
@@ -144,11 +148,11 @@ struct RotateRightInstr {
     uint32_t shift;
 };
 
-// GEP: base pointer + constant byte offset
+// GEP: base pointer + dynamic byte offset (both IRValueRef)
 struct GEPInstr {
     Opcode op; IRType resultType;
     IRValueRef base;
-    int64_t byteOffset;
+    IRValueRef byteOffset;
 };
 
 struct BranchInstr {
@@ -185,6 +189,18 @@ struct CallHeader {
     Opcode op; IRType resultType;
     uint64_t funcPtr;   // address of the C++ function (cast to uint64_t)
     uint32_t numArgs;
+};
+
+// ThreadId: SIMT thread index
+struct ThreadIdInstr {
+    Opcode op; IRType resultType; // Int64
+};
+
+// AtomicAdd: atomic fetch-and-add memory op
+struct AtomicAddInstr {
+    Opcode op; IRType resultType;
+    IRValueRef ptr;
+    IRValueRef val;
 };
 
 // ─── Basic block ──────────────────────────────────────────────────────────────
@@ -240,7 +256,7 @@ public:
                          IRValueRef a, IRValueRef b);
     IRValueRef addUnary(Opcode op, IRType resultType, IRValueRef a);
     IRValueRef addRotateRight(IRValueRef val, uint32_t shift);
-    IRValueRef addGEP(IRValueRef base, int64_t byteOffset);
+    IRValueRef addGEP(IRValueRef base, IRValueRef byteOffset);
     IRValueRef addLoad(IRType resultType, IRValueRef ptr);
     IRValueRef addStore(IRValueRef ptr, IRValueRef value);
     IRValueRef addBranch(uint32_t targetBlock);
@@ -252,6 +268,8 @@ public:
     IRValueRef addCall(IRType resultType,
                        uint64_t funcPtr,
                        std::vector<IRValueRef> args);
+    IRValueRef addThreadId();
+    IRValueRef addAtomicAdd(IRValueRef ptr, IRValueRef val);
 
     // Patch a PHI entry in-place (entry must already be allocated with a slot).
     // Use only when the PHI was created with a placeholder entry for the back-edge.

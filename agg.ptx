@@ -1,0 +1,56 @@
+.version 7.5
+.target sm_75
+.address_size 64
+
+.visible .entry agg_query(
+    .param .u64 in_customer_id,
+    .param .u64 in_amount,
+    .param .u64 num_rows,
+    .param .u64 ht_ptr
+) {
+    .reg .pred %p<3>;
+    .reg .u32 %r<5>;
+    .reg .u64 %rd<20>;
+
+    // tid
+    mov.u32 %r1, %tid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %ctaid.x;
+    mad.lo.s32 %r4, %r3, %r2, %r1;
+    cvt.u64.u32 %rd1, %r4;
+
+    ld.param.u64 %rd2, [num_rows];
+    setp.ge.u64 %p1, %rd1, %rd2;
+    @%p1 bra EXIT;
+
+    // load customer_id
+    ld.param.u64 %rd3, [in_customer_id];
+    cvta.to.global.u64 %rd4, %rd3;
+    mul.lo.u64 %rd5, %rd1, 8;
+    add.u64 %rd6, %rd4, %rd5;
+    ld.global.u64 %rd7, [%rd6];
+
+    // load amount
+    ld.param.u64 %rd8, [in_amount];
+    cvta.to.global.u64 %rd9, %rd8;
+    add.u64 %rd10, %rd9, %rd5;
+    ld.global.u64 %rd11, [%rd10];
+
+    // hash = customer_id % 16
+    rem.u64 %rd12, %rd7, 16;
+    mul.lo.u64 %rd13, %rd12, 16;
+
+    ld.param.u64 %rd14, [ht_ptr];
+    cvta.to.global.u64 %rd15, %rd14;
+    add.u64 %rd16, %rd15, %rd13;
+
+    // set key
+    st.global.u64 [%rd16], %rd7;
+
+    // add amount
+    add.u64 %rd17, %rd16, 8;
+    atom.global.add.u64 %rd18, [%rd17], %rd11;
+
+EXIT:
+    ret;
+}

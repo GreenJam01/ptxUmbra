@@ -1,0 +1,95 @@
+.version 7.5
+.target sm_75
+.address_size 64
+
+.visible .entry umbra_query( .param .u64 in_cols, .param .u64 out_cols, .param .u64 num_rows, .param .u64 out_count ) {
+  .reg .pred %p2;
+  .reg .pred %p250;
+  .reg .u64 %r0;
+  .reg .u64 %r30;
+  .reg .u64 %r46;
+  .reg .u64 %r58;
+  .reg .u64 %r66;
+  .reg .u64 %r82;
+  .reg .u64 %r94;
+  .reg .u64 %r114;
+  .reg .u64 %r126;
+  .reg .u64 %r134;
+  .reg .u64 %r146;
+  .reg .u64 %r158;
+  .reg .u64 %r166;
+  .reg .u64 %r182;
+  .reg .u64 %r194;
+  .reg .u64 %r202;
+  .reg .u64 %r214;
+  .reg .u64 %r226;
+  .reg .u64 %r234;
+  .reg .u64 %r278;
+  .reg .u64 %r294;
+  .reg .u64 %r306;
+  .reg .u64 %r318;
+  .reg .u64 %r326;
+  .reg .u64 %r338;
+  .reg .u64 %param_0;
+  .reg .u64 %param_1;
+  .reg .u64 %param_2;
+  .reg .u64 %param_3;
+  .reg .u32 %tid_x;
+  .reg .u32 %ntid_x;
+  .reg .u32 %ctaid_x;
+  .reg .u32 %tid_32;
+
+  ld.param.u64 %param_0, [in_cols];
+  ld.param.u64 %param_1, [out_cols];
+  ld.param.u64 %param_2, [num_rows];
+  ld.param.u64 %param_3, [out_count];
+  cvta.to.global.u64 %param_0, %param_0;
+  cvta.to.global.u64 %param_1, %param_1;
+  cvta.to.global.u64 %param_3, %param_3;
+
+BB_0:
+  mov.u32 %tid_x, %tid.x;
+  mov.u32 %ntid_x, %ntid.x;
+  mov.u32 %ctaid_x, %ctaid.x;
+  mad.lo.s32 %tid_32, %ctaid_x, %ntid_x, %tid_x;
+  cvt.u64.u32 %r0, %tid_32;
+  setp.lt.s64 %p2, %r0, %param_2;
+  @%p2 bra BB_1;
+  bra BB_2;
+BB_1:
+  mov.u64 %r30, 0;
+  add.u64 %r46, %param_0, %r30;
+  ld.global.u64 %r58, [%r46];
+  mov.u64 %r66, 8;
+  mul.lo.u64 %r82, %r0, %r66;
+  add.u64 %r94, %r58, %r82;
+  add.u64 %r114, %param_0, %r66;
+  ld.global.u64 %r126, [%r114];
+  mul.lo.u64 %r134, %r0, %r66;
+  add.u64 %r146, %r126, %r134;
+  ld.global.u64 %r158, [%r146];
+  mov.u64 %r166, 16;
+  add.u64 %r182, %param_0, %r166;
+  ld.global.u64 %r194, [%r182];
+  mul.lo.u64 %r202, %r0, %r66;
+  add.u64 %r214, %r194, %r202;
+  ld.global.u64 %r226, [%r214];
+  mov.u64 %r234, 50;
+  setp.gt.s64 %p250, %r226, %r234;
+  @%p250 bra BB_3;
+  bra BB_4;
+BB_2:
+  ret;
+BB_3:
+  mov.u64 %r278, 1;
+  atom.global.add.u64 %r294, [%param_3], %r278;
+  add.u64 %r306, %param_1, %r30;
+  ld.global.u64 %r318, [%r306];
+  mul.lo.u64 %r326, %r294, %r66;
+  add.u64 %r338, %r318, %r326;
+  st.global.u64 [%r338], %r158;
+  bra BB_5;
+BB_4:
+BB_5:
+  bra BB_2;
+}

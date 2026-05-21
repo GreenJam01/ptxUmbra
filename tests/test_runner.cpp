@@ -1,5 +1,6 @@
 #include "../src/sql/sql_runner.hpp"
 #include "../src/ir/umbra_ir.hpp"
+#include "../src/backend/llvm_ptx_backend.hpp"
 
 #include <algorithm>
 #include <iostream>
@@ -326,12 +327,72 @@ static void runAggTests(std::vector<TestFailure>& failures) {
     }
 }
 
+static void runLlvmPtxSubsetTests(std::vector<TestFailure>& failures) {
+    auto orders = std::make_unique<InMemoryTable>(makeTable(
+        "orders",
+        {"id", "customer_id", "amount"},
+        {
+            {10, 11, 12, 13, 14},
+            {1, 2, 1, 3, 2},
+            {50, 150, 200, 75, 300},
+        }));
+    std::vector<const InMemoryTable*> tables = {orders.get()};
+    LlvmPtxBackend backend;
+
+    auto expectAccepted = [&](const std::string& name, const std::string& sql) {
+        LlvmPtxCompileResult r = backend.compileRestrictedSQL(sql, tables);
+        if (!r.accepted) {
+            std::string msg = "expected accepted query; reasons:";
+            for (const auto& reason : r.reasons) msg += " [" + reason + "]";
+            failures.push_back({name, msg});
+            return;
+        }
+        if (r.llvmIR.find("define ptx_kernel void @umbra_query") == std::string::npos) {
+            failures.push_back({name, "expected generated NVPTX-shaped LLVM IR"});
+        }
+        if (r.ptx.find(".visible .entry umbra_query") == std::string::npos) {
+            failures.push_back({name, "expected generated PTX preview"});
+        }
+    };
+
+    auto expectRejected = [&](const std::string& name, const std::string& sql) {
+        LlvmPtxCompileResult r = backend.compileRestrictedSQL(sql, tables);
+        if (r.accepted) {
+            failures.push_back({name, "expected rejected query"});
+        }
+        if (r.reasons.empty()) {
+            failures.push_back({name, "expected rejection reasons"});
+        }
+    };
+
+    expectAccepted(
+        "ptx-subset-project",
+        "SELECT o.id, o.amount FROM orders o");
+    expectAccepted(
+        "ptx-subset-filter",
+        "SELECT o.id, o.amount FROM orders o WHERE o.amount > 100");
+    expectAccepted(
+        "ptx-subset-arithmetic",
+        "SELECT o.id, o.amount * 2 FROM orders o WHERE o.customer_id = 2 AND o.amount > 100");
+
+    expectRejected(
+        "ptx-reject-join",
+        "SELECT o.id FROM orders o, orders x WHERE o.id = x.id");
+    expectRejected(
+        "ptx-reject-group-by",
+        "SELECT o.customer_id, SUM(o.amount) FROM orders o GROUP BY o.customer_id");
+    expectRejected(
+        "ptx-reject-order-by",
+        "SELECT o.id FROM orders o ORDER BY o.amount");
+}
+
 int main() {
     std::vector<TestFailure> failures;
 
     runSqlBehaviorTests(failures);
     runIrTests(failures);
     runAggTests(failures);
+    runLlvmPtxSubsetTests(failures);
 
     if (failures.empty()) {
         std::cout << "[PASS] All tests passed\n";

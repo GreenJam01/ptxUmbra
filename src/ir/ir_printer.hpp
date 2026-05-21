@@ -88,7 +88,7 @@ inline void printInstruction(const IRProgram& prog, IRValueRef ref,
             const GEPInstr* gi = reinterpret_cast<const GEPInstr*>(h);
             out << "  " << resultStr << " = gep ptr "
                 << fmtRef(prog, gi->base)
-                << " + " << gi->byteOffset << "\n";
+                << " + " << fmtRef(prog, gi->byteOffset) << "\n";
             break;
         }
         case Opcode::Branch: {
@@ -131,6 +131,16 @@ inline void printInstruction(const IRProgram& prog, IRValueRef ref,
                 out << fmtRef(prog, args[i]);
             }
             out << ")\n";
+            break;
+        }
+        case Opcode::ThreadId: {
+            out << "  " << resultStr << " = thread_id\n";
+            break;
+        }
+        case Opcode::AtomicAdd: {
+            const AtomicAddInstr* aa = reinterpret_cast<const AtomicAddInstr*>(h);
+            out << "  " << resultStr << " = atomic_add " << irTypeName(rt)
+                << " [" << fmtRef(prog, aa->ptr) << "], " << fmtRef(prog, aa->val) << "\n";
             break;
         }
     }

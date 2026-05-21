@@ -92,6 +92,10 @@ public:
     void produce(OperatorTranslator* parent) override;
     void consume(ConsumerScope& scope, OperatorTranslator* child) override;
 
+    // Kernel-split entry points used by the SQL runner for hash joins.
+    void produceBuildKernel(OperatorTranslator* parent);
+    void produceProbeKernel(OperatorTranslator* parent);
+
     // Introspection for EXPLAIN / operator tree printing
     OperatorTranslator* buildSideOp() const { return buildSide; }
     OperatorTranslator* probeSideOp() const { return probeSide; }

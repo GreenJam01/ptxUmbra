@@ -22,6 +22,7 @@ struct QueryResult {
 //
 //   tt=1  → Tidy Tuples: operator tree + Umbra IR (before/after DCE)
 //   fs=1  → Flying Start: native assembly + compilation statistics
+//   ptx=1 → Experimental LLVM/NVPTX subset diagnostics
 //
 // Both can be combined: EXPLAIN tt=1 fs=1 <sql>
 // EXPLAIN alone (no flags) shows the operator tree only.
@@ -29,6 +30,7 @@ struct ExplainOptions {
     bool showTree = false;   // always on for EXPLAIN
     bool showTT   = false;   // tt=1  : Tidy Tuples / Umbra IR
     bool showFS   = false;   // fs=1  : Flying Start assembly
+    bool showPTX  = false;   // ptx=1 : LLVM/NVPTX subset diagnostics
 };
 
 // ─── Entry point ──────────────────────────────────────────────────────────────

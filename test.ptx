@@ -1,0 +1,46 @@
+.version 7.5
+.target sm_75
+.address_size 64
+
+.visible .entry umbra_query(
+    .param .u64 in_id,
+    .param .u64 out_id,
+    .param .u64 num_rows,
+    .param .u64 out_count
+) {
+    .reg .pred %p<3>;
+    .reg .u32 %r<5>;
+    .reg .u64 %rd<12>;
+
+    mov.u32 %r1, %tid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %ctaid.x;
+    mad.lo.s32 %r4, %r3, %r2, %r1;
+    cvt.u64.u32 %rd1, %r4;
+
+    ld.param.u64 %rd2, [num_rows];
+    setp.ge.u64 %p1, %rd1, %rd2;
+    @%p1 bra EXIT;
+
+    ld.param.u64 %rd3, [in_id];
+    cvta.to.global.u64 %rd4, %rd3;
+    mul.lo.u64 %rd5, %rd1, 8;
+    add.u64 %rd6, %rd4, %rd5;
+    ld.global.u64 %rd7, [%rd6];
+
+    setp.le.s64 %p2, %rd7, 1;
+    @%p2 bra EXIT;
+
+    ld.param.u64 %rd8, [out_count];
+    cvta.to.global.u64 %rd9, %rd8;
+    atom.global.add.u64 %rd10, [%rd9], 1;
+
+    ld.param.u64 %rd3, [out_id];
+    cvta.to.global.u64 %rd4, %rd3;
+    mul.lo.u64 %rd5, %rd10, 8;
+    add.u64 %rd6, %rd4, %rd5;
+    st.global.u64 [%rd6], %rd7;
+
+EXIT:
+    ret;
+}

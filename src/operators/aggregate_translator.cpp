@@ -253,84 +253,60 @@ void AggregateTranslator::consumeChild(ConsumerScope& scope) {
     CodegenContext& cg = ctx->codegen;
     IRProgram& prog    = ctx->program;
 
-    IRValueRef tblPtr = prog.addConstInt(
-        reinterpret_cast<int64_t>(aggTable), IRType::Ptr);
-
     // Evaluate group key expressions
     std::vector<SQLValue> keyVals;
     for (const GroupSpec& gs : groupSpecs)
         keyVals.push_back(gs.keyEval(scope));
 
-    // Compute hash of group keys (or 0 for global aggregate)
-    IRValueRef hashRef;
-    if (groupSpecs.empty()) {
-        hashRef = prog.addConstInt(0, IRType::UInt64);
-    } else {
-        UInt64 h = hashValues(cg, keyVals);
-        hashRef = h.ref;
-    }
-
-    // Evaluate aggregate argument expressions (skip CountStar — no arg slot)
+    // Evaluate aggregate argument expressions
     std::vector<SQLValue> aggArgs;
     for (const AggSpec& as : aggSpecs) {
-        if (as.kind == AggKind::CountStar || !as.argEval)
-            continue;
-        aggArgs.push_back(as.argEval(scope));
+        if (as.kind == AggKind::CountStar) {
+            aggArgs.push_back(makeNonNullSQLValue(prog.addConstInt(1, IRType::Int64), SQLType::BigInt, cg)); // Count is just +1
+        } else if (as.argEval) {
+            aggArgs.push_back(as.argEval(scope));
+        }
     }
 
-    // Store keys into keyBuf_ using IR Store instructions
-    for (size_t i = 0; i < keyVals.size(); ++i) {
-        IRValueRef addr = prog.addConstInt(
-            reinterpret_cast<int64_t>(&keyBuf_[i]), IRType::Ptr);
-        prog.addStore(addr, keyVals[i].valueRef);
+    // -- GPU PTX Adaptation: Skip CPU host structures --
+    // We emit IR to atomically update a hash table in GPU global memory.
+    // In a real system, the hash table pointer would be a parameter.
+    // For this POC, we use a dummy base pointer and compute an offset.
+    IRValueRef basePtr = prog.addConstInt(0x400000000ULL, IRType::Ptr);
+    IRValueRef slotIndex;
+
+    if (groupSpecs.empty()) {
+        slotIndex = prog.addConstInt(0, IRType::Int64);
+    } else {
+        UInt64 h = hashValues(cg, keyVals);
+        // modulo hash by some dummy bucket count
+        IRValueRef capacity = prog.addConstInt(1024, IRType::Int64);
+        slotIndex = prog.addBinary(Opcode::Rem, IRType::Int64, h.ref, capacity);
     }
-    // Store agg args into accBuf_
+
+    // Emulate atomic aggregation into the slots
+    // slotPtr = basePtr + slotIndex * (row_stride)
+    IRValueRef stride = prog.addConstInt(aggArgs.size() * 8, IRType::Int64);
+    IRValueRef byteOffset = prog.addBinary(Opcode::Mul, IRType::Int64, slotIndex, stride);
+    IRValueRef rowPtr = prog.addGEP(basePtr, byteOffset);
+
     for (size_t i = 0; i < aggArgs.size(); ++i) {
-        IRValueRef addr = prog.addConstInt(
-            reinterpret_cast<int64_t>(&accBuf_[i]), IRType::Ptr);
-        prog.addStore(addr, aggArgs[i].valueRef);
+        IRValueRef colOffset = prog.addConstInt(i * 8, IRType::Int64);
+        IRValueRef accPtr = prog.addGEP(rowPtr, colOffset);
+        prog.addAtomicAdd(accPtr, aggArgs[i].valueRef);
     }
-
-    // Call upsert with buffer pointers
-    IRValueRef keyBufPtr = prog.addConstInt(
-        reinterpret_cast<int64_t>(keyBuf_.data()), IRType::Ptr);
-    IRValueRef accBufPtr = prog.addConstInt(
-        reinterpret_cast<int64_t>(accBuf_.data()), IRType::Ptr);
-
-    using UpsertFn = void(*)(RuntimeAggTable*, uint64_t, const int64_t*, const int64_t*);
-    static UpsertFn upsertFn = [](RuntimeAggTable* tbl, uint64_t hash,
-                                   const int64_t* keys, const int64_t* args) {
-        RuntimeAggTable::upsert(tbl, hash, keys, args);
-    };
-
-    prog.addCall(IRType::Void, reinterpret_cast<uint64_t>(upsertFn),
-                 {tblPtr, hashRef, keyBufPtr, accBufPtr});
 }
 
 void AggregateTranslator::emitOutput() {
     CodegenContext& cg = ctx->codegen;
     IRProgram& prog    = ctx->program;
 
-    IRValueRef tblPtr = prog.addConstInt(
-        reinterpret_cast<int64_t>(aggTable), IRType::Ptr);
-
-    // Get number of groups
-    using NumGroupsFn = int64_t(*)(RuntimeAggTable*);
-    static NumGroupsFn numGroupsFn = [](RuntimeAggTable* tbl) -> int64_t {
-        return RuntimeAggTable::numGroups(tbl);
-    };
-    IRValueRef totalGroups = prog.addCall(IRType::Int64,
-        reinterpret_cast<uint64_t>(numGroupsFn), {tblPtr});
-
-    using GetKeyFn = int64_t(*)(RuntimeAggTable*, int64_t, int64_t);
-    static GetKeyFn getKeyFn = [](RuntimeAggTable* tbl, int64_t idx, int64_t keySlot) -> int64_t {
-        return RuntimeAggTable::getKey(tbl, idx, keySlot);
-    };
-
-    using GetAggFn = int64_t(*)(RuntimeAggTable*, int64_t, int64_t);
-    static GetAggFn getAggFn = [](RuntimeAggTable* tbl, int64_t idx, int64_t aggSpecIdx) -> int64_t {
-        return RuntimeAggTable::getAgg(tbl, idx, aggSpecIdx);
-    };
+    // -- GPU PTX Adaptation: Skip CPU host structures --
+    // We simulate scanning the hash table built in the first phase.
+    
+    // For POC, simulate some number of groups (1 for global, 16 for group by).
+    int64_t numGroups = groupSpecs.empty() ? 1 : 16;
+    IRValueRef totalGroups = prog.addConstInt(numGroups, IRType::Int64);
 
     IRValueRef zero = prog.addConstInt(0, IRType::Int64);
     IRValueRef one  = prog.addConstInt(1, IRType::Int64);
@@ -351,22 +327,22 @@ void AggregateTranslator::emitOutput() {
 
     // Load group key values and bind to output IUs
     ConsumerScope outScope;
-    for (const GroupSpec& gs : groupSpecs) {
-        IRValueRef slotConst = prog.addConstInt(gs.keySlot, IRType::Int64);
-        IRValueRef keyVal = prog.addCall(IRType::Int64,
-            reinterpret_cast<uint64_t>(getKeyFn),
-            {tblPtr, idxPhi, slotConst});
-        outScope.bind(gs.outputIU, makeNonNullSQLValue(keyVal, gs.outputIU->type, cg));
+    IRValueRef basePtr = prog.addConstInt(0x400000000ULL, IRType::Ptr);
+    IRValueRef stride = prog.addConstInt(aggSpecs.size() * 8, IRType::Int64);
+    IRValueRef byteOffset = prog.addBinary(Opcode::Mul, IRType::Int64, idxPhi, stride);
+    IRValueRef rowPtr = prog.addGEP(basePtr, byteOffset);
+
+    // Simulated dummy loads for keys/aggs.
+    for (size_t i = 0; i < groupSpecs.size(); ++i) {
+        IRValueRef keyVal = prog.addConstInt(0, IRType::Int64);
+        outScope.bind(groupSpecs[i].outputIU, makeNonNullSQLValue(keyVal, groupSpecs[i].outputIU->type, cg));
     }
 
-    // Load aggregate values and bind to output IUs
-    for (size_t ai = 0; ai < aggSpecs.size(); ++ai) {
-        IRValueRef aiConst = prog.addConstInt(static_cast<int64_t>(ai), IRType::Int64);
-        IRValueRef aggVal = prog.addCall(IRType::Int64,
-            reinterpret_cast<uint64_t>(getAggFn),
-            {tblPtr, idxPhi, aiConst});
-        outScope.bind(aggSpecs[ai].outputIU,
-                      makeNonNullSQLValue(aggVal, aggSpecs[ai].outputIU->type, cg));
+    for (size_t i = 0; i < aggSpecs.size(); ++i) {
+        IRValueRef colOffset = prog.addConstInt(i * 8, IRType::Int64);
+        IRValueRef accPtr = prog.addGEP(rowPtr, colOffset);
+        IRValueRef accVal = prog.addLoad(IRType::Int64, accPtr);
+        outScope.bind(aggSpecs[i].outputIU, makeNonNullSQLValue(accVal, aggSpecs[i].outputIU->type, cg));
     }
 
     if (parentOp) parentOp->consume(outScope, this);
