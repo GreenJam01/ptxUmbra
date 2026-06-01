@@ -25,6 +25,12 @@ uint32_t IRProgram::beginFunction(const std::string& name,
 
     currentFnIdx  = fnIdx;
     currentBlkIdx = 0;
+
+    // Clear constant cache so each function gets its own deduplicated constants.
+    // Without this, constants from a prior function would be referenced by their
+    // old IRValueRef, which is not declared in the new function's .reg section.
+    constIntCache.clear();
+
     return fnIdx;
 }
 
@@ -169,6 +175,42 @@ IRValueRef IRProgram::addAtomicAdd(IRValueRef ptr, IRValueRef val) {
     return emit(AtomicAddInstr{Opcode::AtomicAdd, IRType::Int64, ptr, val});
 }
 
+IRValueRef IRProgram::addAtomicAddF64(IRValueRef ptr, IRValueRef val) {
+    return emit(AtomicAddInstr{Opcode::AtomicAddF64, IRType::Double, ptr, val});
+}
+
+IRValueRef IRProgram::addAtomicMin(IRValueRef ptr, IRValueRef val) {
+    return emit(AtomicAddInstr{Opcode::AtomicMin, IRType::Int64, ptr, val});
+}
+
+IRValueRef IRProgram::addAtomicMax(IRValueRef ptr, IRValueRef val) {
+    return emit(AtomicAddInstr{Opcode::AtomicMax, IRType::Int64, ptr, val});
+}
+
+IRValueRef IRProgram::addAtomicExch(IRValueRef ptr, IRValueRef val) {
+    return emit(AtomicAddInstr{Opcode::AtomicExch, IRType::Int64, ptr, val});
+}
+
+IRValueRef IRProgram::addAtomicCAS(IRValueRef ptr, IRValueRef expected, IRValueRef desired) {
+    return emit(AtomicCASInstr{Opcode::AtomicCAS, IRType::Int64, ptr, expected, desired});
+}
+
+IRValueRef IRProgram::addSIToFP(IRValueRef val) {
+    return emit(UnaryInstr{Opcode::SIToFP, IRType::Double, val});
+}
+
+IRValueRef IRProgram::addFDiv(IRValueRef a, IRValueRef b) {
+    return emit(BinaryInstr{Opcode::FDiv, IRType::Double, a, b});
+}
+
+IRValueRef IRProgram::addBitcastIntToFloat(IRValueRef val) {
+    return emit(UnaryInstr{Opcode::BitcastIntToFloat, IRType::Double, val});
+}
+
+IRValueRef IRProgram::addBitcastFloatToInt(IRValueRef val) {
+    return emit(UnaryInstr{Opcode::BitcastFloatToInt, IRType::Int64, val});
+}
+
 // ─── Instruction size ──────────────────────────────────────────────────────────
 
 size_t IRProgram::instrSize(IRValueRef ref) const {
@@ -190,7 +232,12 @@ size_t IRProgram::instrSize(IRValueRef ref) const {
             return sizeof(CallHeader) + ch->numArgs * sizeof(IRValueRef);
         }
         case Opcode::ThreadId:     return sizeof(ThreadIdInstr);
-        case Opcode::AtomicAdd:    return sizeof(AtomicAddInstr);
+        case Opcode::AtomicAdd:
+        case Opcode::AtomicAddF64:
+        case Opcode::AtomicMin:
+        case Opcode::AtomicMax:
+        case Opcode::AtomicExch:   return sizeof(AtomicAddInstr);
+        case Opcode::AtomicCAS:    return sizeof(AtomicCASInstr);
         // Binary instructions
         case Opcode::Add: case Opcode::Sub: case Opcode::Mul:
         case Opcode::Div: case Opcode::Rem: case Opcode::And:
@@ -205,7 +252,12 @@ size_t IRProgram::instrSize(IRValueRef ref) const {
         // Unary instructions
         case Opcode::Load: case Opcode::ZExt: case Opcode::SExt:
         case Opcode::LNot: case Opcode::IsNull:
+        case Opcode::SIToFP: case Opcode::BitcastIntToFloat:
+        case Opcode::BitcastFloatToInt:
             return sizeof(UnaryInstr);
+        // Float binary
+        case Opcode::FDiv:
+            return sizeof(BinaryInstr);
     }
     return sizeof(InstrHeader);  // fallback
 }
@@ -333,13 +385,16 @@ void IRProgram::eliminateDeadCode() {
                     case Opcode::CmpLt: case Opcode::CmpGt:
                     case Opcode::CmpLe: case Opcode::CmpGe:
                     case Opcode::LAnd:  case Opcode::LOr:
-                    case Opcode::Store: {
+                    case Opcode::Store:
+                    case Opcode::FDiv: {
                         auto* bi = reinterpret_cast<const BinaryInstr*>(h);
                         countUse(bi->arg0); countUse(bi->arg1);
                         break;
                     }
                     case Opcode::Load: case Opcode::ZExt: case Opcode::SExt:
-                    case Opcode::LNot: case Opcode::IsNull: {
+                    case Opcode::LNot: case Opcode::IsNull:
+                    case Opcode::SIToFP: case Opcode::BitcastIntToFloat:
+                    case Opcode::BitcastFloatToInt: {
                         auto* ui = reinterpret_cast<const UnaryInstr*>(h);
                         countUse(ui->arg0);
                         break;
@@ -360,10 +415,21 @@ void IRProgram::eliminateDeadCode() {
                         countUse(ci->cond);
                         break;
                     }
-                    case Opcode::AtomicAdd: {
+                    case Opcode::AtomicAdd:
+                    case Opcode::AtomicAddF64:
+                    case Opcode::AtomicMin:
+                    case Opcode::AtomicMax:
+                    case Opcode::AtomicExch: {
                         auto* ai = reinterpret_cast<const AtomicAddInstr*>(h);
                         countUse(ai->ptr);
                         countUse(ai->val);
+                        break;
+                    }
+                    case Opcode::AtomicCAS: {
+                        auto* ci = reinterpret_cast<const AtomicCASInstr*>(h);
+                        countUse(ci->ptr);
+                        countUse(ci->expected);
+                        countUse(ci->desired);
                         break;
                     }
                     case Opcode::Return: {
@@ -406,6 +472,11 @@ void IRProgram::eliminateDeadCode() {
                             case Opcode::Store:
                             case Opcode::Call:
                             case Opcode::AtomicAdd:
+                            case Opcode::AtomicAddF64:
+                            case Opcode::AtomicMin:
+                            case Opcode::AtomicMax:
+                            case Opcode::AtomicExch:
+                            case Opcode::AtomicCAS:
                                 return false;  // never remove
                             default:
                                 return useCounts.count(ref) == 0;

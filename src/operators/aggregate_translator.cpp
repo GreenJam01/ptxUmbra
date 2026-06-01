@@ -230,9 +230,21 @@ AggregateTranslator::~AggregateTranslator() {
 
 void AggregateTranslator::produce(OperatorTranslator* p) {
     parentOp = p;
+
+    // Output-scan mode: instead of re-running child accumulation, emit the
+    // "scan the agg HT and emit rows" kernel body.  The parent chain (e.g.
+    // SelectTranslator for HAVING, or PrintTranslator directly) has already
+    // had its own parent set by the caller before calling produce() on us.
+    if (outputScanMode_) {
+        emitOutputKernel(parentOp);
+        return;
+    }
+
     IRProgram& prog = ctx->program;
 
-    // For global aggregates (no group keys): seed one empty group before consuming
+    // For global aggregates (no group keys): seed one empty group before consuming.
+    // Note: addCall() is a no-op in PTX; the GPU uses slot 0 and the
+    // occupied-count mechanism signals non-empty results.
     if (groupSpecs.empty()) {
         IRValueRef tblPtr = prog.addConstInt(
             reinterpret_cast<int64_t>(aggTable), IRType::Ptr);
@@ -249,108 +261,319 @@ void AggregateTranslator::consume(ConsumerScope& scope, OperatorTranslator* /*ch
     consumeChild(scope);
 }
 
+// AGG_HT_CAPACITY, AGG_HT_BASE_OFFSET are in aggregate_translator.hpp.
+
 void AggregateTranslator::consumeChild(ConsumerScope& scope) {
     CodegenContext& cg = ctx->codegen;
     IRProgram& prog    = ctx->program;
+
+    // ── Slot layout ──────────────────────────────────────────────────────────
+    // K=0 (global): [acc_0..acc_{A-1}][count]         stride = A+1 fields
+    // K>0 (GROUP BY): [tag][key_0..key_{K-1}][acc_0..acc_{A-1}][count]
+    //                 tag at offset 0 (CAS sentinel: 0=empty, fullHash=occupied)
+    //                 key_k at (1+k)*8,  acc_s at (1+K+s)*8,  count at (1+K+A)*8
+    //                 stride = K+A+2 fields
+    // Using fullHash (hash of ALL keys) as the CAS tag eliminates the multi-key
+    // initialization race: no individual key fields need to be read during build.
+    int numGroupKeys = (int)groupSpecs.size();
+    int numAccSlots  = aggTable->numAccs;
+    int keyOff       = (numGroupKeys > 0) ? 1 : 0;  // 0 for global, 1 for GROUP BY (tag word)
+    int strideFields = keyOff + numGroupKeys + numAccSlots + 1;
 
     // Evaluate group key expressions
     std::vector<SQLValue> keyVals;
     for (const GroupSpec& gs : groupSpecs)
         keyVals.push_back(gs.keyEval(scope));
 
-    // Evaluate aggregate argument expressions
-    std::vector<SQLValue> aggArgs;
+    // Evaluate aggregate argument expressions (one per logical aggSpec)
+    std::vector<SQLValue> aggArgVals;
     for (const AggSpec& as : aggSpecs) {
         if (as.kind == AggKind::CountStar) {
-            aggArgs.push_back(makeNonNullSQLValue(prog.addConstInt(1, IRType::Int64), SQLType::BigInt, cg)); // Count is just +1
+            aggArgVals.push_back(makeNonNullSQLValue(
+                prog.addConstInt(1, IRType::Int64), SQLType::BigInt, cg));
         } else if (as.argEval) {
-            aggArgs.push_back(as.argEval(scope));
+            aggArgVals.push_back(as.argEval(scope));
+        } else {
+            aggArgVals.push_back(makeNonNullSQLValue(
+                prog.addConstInt(0, IRType::Int64), SQLType::BigInt, cg));
         }
     }
 
-    // -- GPU PTX Adaptation: Skip CPU host structures --
-    // We emit IR to atomically update a hash table in GPU global memory.
-    // In a real system, the hash table pointer would be a parameter.
-    // For this POC, we use a dummy base pointer and compute an offset.
-    IRValueRef basePtr = prog.addConstInt(0x400000000ULL, IRType::Ptr);
-    IRValueRef slotIndex;
+    // Agg HT pointer = param[4] + AGG_HT_BASE_OFFSET
+    IRValueRef htBase   = IRProgram::paramRef(prog.currentFnIdx, 4);
+    IRValueRef htOffset = prog.addConstInt(AGG_HT_BASE_OFFSET, IRType::Int64);
+    IRValueRef htPtr    = prog.addGEP(htBase, htOffset);
+
+    // Stride constant (emitted in current/entry block, used inside probe loop)
+    IRValueRef stride = prog.addConstInt(strideFields * 8, IRType::Int64);
+
+    // ── Probe-loop state ─────────────────────────────────────────────────────
+    IRValueRef slotPtr     = NullRef;  // pointer to start of matched/claimed slot
+    IRValueRef slotIdxPhi  = NullRef;  // PHI node for slot index in probe loop
+    IRValueRef mask64      = NullRef;
+    IRValueRef one64       = NullRef;
+    uint32_t   probeHdrBlk = 0;
+    uint32_t   probeNxtBlk = 0;
+    uint32_t   probeDoneBlk= 0;
 
     if (groupSpecs.empty()) {
-        slotIndex = prog.addConstInt(0, IRType::Int64);
+        // Global aggregate: always slot 0
+        slotPtr = htPtr;
     } else {
+        // GROUP BY: tag-based linear probing.
+        // fullHash = hash of ALL group keys (non-zero by construction).
+        // CAS(tag, 0, fullHash): 0→fullHash claims slot; tag==fullHash is our group.
+        // Tag-based match means we NEVER read individual key fields during build,
+        // eliminating all multi-key initialization races.
         UInt64 h = hashValues(cg, keyVals);
-        // modulo hash by some dummy bucket count
-        IRValueRef capacity = prog.addConstInt(1024, IRType::Int64);
-        slotIndex = prog.addBinary(Opcode::Rem, IRType::Int64, h.ref, capacity);
+        IRValueRef zero64   = prog.addConstInt(0, IRType::Int64);
+        // Ensure non-zero: OR with ZExt(h==0) gives 0→1, non-zero→unchanged
+        IRValueRef isZero   = prog.addBinary(Opcode::CmpEq, IRType::Bool, h.ref, zero64);
+        IRValueRef zeroAdj  = prog.addUnary(Opcode::ZExt, IRType::Int64, isZero);
+        IRValueRef fullHash = prog.addBinary(Opcode::Or,  IRType::Int64, h.ref, zeroAdj);
+
+        mask64    = prog.addConstInt(AGG_HT_CAPACITY - 1, IRType::Int64);
+        one64     = prog.addConstInt(1, IRType::Int64);
+        IRValueRef initSlot = prog.addBinary(Opcode::And, IRType::Int64, fullHash, mask64);
+
+        // Block layout:
+        //   entryBlk    → probeHdrBlk
+        //   probeHdrBlk: slotIdx PHI, CAS tag, isNew → probeNewBlk
+        //                                              isMatch → probeUpdBlk
+        //                                              else → probeNxtBlk
+        //   probeNewBlk: write key_0..K-1 (for output scan), → probeUpdBlk
+        //   probeUpdBlk: update accumulators, increment count, → probeDoneBlk
+        //   probeNxtBlk: advance slot, patch back-edge PHI, → probeHdrBlk
+        //   probeDoneBlk: [fall through]
+        uint32_t entryBlk    = prog.currentBlkIdx;
+        probeHdrBlk          = prog.addBlock("agg_probe_hdr");
+        uint32_t chkMatchBlk = prog.addBlock("agg_probe_chkmatch");
+        uint32_t probeNewBlk = prog.addBlock("agg_probe_new");
+        uint32_t probeUpdBlk = prog.addBlock("agg_probe_upd");
+        probeNxtBlk          = prog.addBlock("agg_probe_nxt");
+        probeDoneBlk         = prog.addBlock("agg_probe_done");
+
+        // entryBlk → probeHdrBlk
+        prog.addBranch(probeHdrBlk);
+
+        // ── probeHdrBlk ──────────────────────────────────────────────────────
+        prog.setInsertionPoint(prog.currentFnIdx, probeHdrBlk);
+        slotIdxPhi = prog.addPhi(IRType::Int64,
+                                 {{initSlot, entryBlk}, {NullRef, 0}});
+        IRValueRef byteOff = prog.addBinary(Opcode::Mul, IRType::Int64, slotIdxPhi, stride);
+        IRValueRef curSlot = prog.addGEP(htPtr, byteOff);  // tag word is at offset 0
+
+        IRValueRef oldTag  = prog.addAtomicCAS(curSlot, zero64, fullHash);
+        IRValueRef isNew   = prog.addBinary(Opcode::CmpEq, IRType::Bool, oldTag, zero64);
+        prog.addCondBranch(isNew, probeNewBlk, chkMatchBlk);
+
+        // ── chkMatchBlk ──────────────────────────────────────────────────────
+        prog.setInsertionPoint(prog.currentFnIdx, chkMatchBlk);
+        IRValueRef isMatch = prog.addBinary(Opcode::CmpEq, IRType::Bool, oldTag, fullHash);
+        prog.addCondBranch(isMatch, probeUpdBlk, probeNxtBlk);
+
+        // ── probeNewBlk: we claimed the slot — write key_0..K-1 ──────────────
+        prog.setInsertionPoint(prog.currentFnIdx, probeNewBlk);
+        for (int k = 0; k < numGroupKeys; ++k) {
+            IRValueRef kPtr = prog.addGEP(curSlot, prog.addConstInt((1 + k) * 8, IRType::Int64));
+            prog.addStore(kPtr, keyVals[k].valueRef);
+        }
+        prog.addBranch(probeUpdBlk);
+
+        // Continue in probeUpdBlk for common accumulator-update code
+        prog.setInsertionPoint(prog.currentFnIdx, probeUpdBlk);
+        slotPtr = curSlot;  // IRValueRef from probeHdrBlk (dominates probeUpdBlk)
     }
 
-    // Emulate atomic aggregation into the slots
-    // slotPtr = basePtr + slotIndex * (row_stride)
-    IRValueRef stride = prog.addConstInt(aggArgs.size() * 8, IRType::Int64);
-    IRValueRef byteOffset = prog.addBinary(Opcode::Mul, IRType::Int64, slotIndex, stride);
-    IRValueRef rowPtr = prog.addGEP(basePtr, byteOffset);
+    // ── Common: atomic accumulator updates ────────────────────────────────────
+    for (int ai = 0; ai < (int)aggSpecs.size(); ++ai) {
+        const AggSpec& as = aggSpecs[ai];
+        int physSlot = as.accSlot;
+        IRValueRef accPtr = prog.addGEP(
+            slotPtr, prog.addConstInt((keyOff + numGroupKeys + physSlot) * 8, IRType::Int64));
 
-    for (size_t i = 0; i < aggArgs.size(); ++i) {
-        IRValueRef colOffset = prog.addConstInt(i * 8, IRType::Int64);
-        IRValueRef accPtr = prog.addGEP(rowPtr, colOffset);
-        prog.addAtomicAdd(accPtr, aggArgs[i].valueRef);
+        switch (as.kind) {
+        case AggKind::Sum:
+            if (as.isFloat)
+                prog.addAtomicAddF64(accPtr, aggArgVals[ai].valueRef);
+            else
+                prog.addAtomicAdd(accPtr, aggArgVals[ai].valueRef);
+            break;
+        case AggKind::CountStar:
+            prog.addAtomicAdd(accPtr, aggArgVals[ai].valueRef);
+            break;
+        case AggKind::Count:
+        case AggKind::CountDistinct: {
+            IRValueRef nullSentinel = prog.addConstInt(
+                std::numeric_limits<int64_t>::min(), IRType::Int64);
+            IRValueRef isNotNull = prog.addBinary(Opcode::CmpNe, IRType::Bool,
+                                                  aggArgVals[ai].valueRef, nullSentinel);
+            IRValueRef increment = prog.addUnary(Opcode::ZExt, IRType::Int64, isNotNull);
+            prog.addAtomicAdd(accPtr, increment);
+            break;
+        }
+        case AggKind::Avg: {
+            if (as.isFloat)
+                prog.addAtomicAddF64(accPtr, aggArgVals[ai].valueRef);
+            else
+                prog.addAtomicAdd(accPtr, aggArgVals[ai].valueRef);
+            IRValueRef cntPtr = prog.addGEP(
+                slotPtr, prog.addConstInt((keyOff + numGroupKeys + physSlot + 1) * 8, IRType::Int64));
+            prog.addAtomicAdd(cntPtr, prog.addConstInt(1, IRType::Int64));
+            break;
+        }
+        case AggKind::Min:
+            prog.addAtomicMin(accPtr, aggArgVals[ai].valueRef);
+            break;
+        case AggKind::Max:
+            prog.addAtomicMax(accPtr, aggArgVals[ai].valueRef);
+            break;
+        }
+    }
+
+    // Increment the occupied-count field
+    IRValueRef countPtr = prog.addGEP(
+        slotPtr, prog.addConstInt((keyOff + numGroupKeys + numAccSlots) * 8, IRType::Int64));
+    prog.addAtomicAdd(countPtr, prog.addConstInt(1, IRType::Int64));
+
+    // ── Close probe loop (GROUP BY only) ──────────────────────────────────────
+    if (!groupSpecs.empty()) {
+        prog.addBranch(probeDoneBlk);
+
+        // probeNxtBlk: (slotIdx + 1) & mask → loop back
+        prog.setInsertionPoint(prog.currentFnIdx, probeNxtBlk);
+        IRValueRef nextSlot = prog.addBinary(Opcode::And, IRType::Int64,
+            prog.addBinary(Opcode::Add, IRType::Int64, slotIdxPhi, one64),
+            mask64);
+        prog.patchPhiEntry(slotIdxPhi, 1, nextSlot, probeNxtBlk);
+        prog.addBranch(probeHdrBlk);
+
+        // Caller continues emitting into probeDoneBlk
+        prog.setInsertionPoint(prog.currentFnIdx, probeDoneBlk);
     }
 }
 
 void AggregateTranslator::emitOutput() {
+    // No-op: output is emitted by a dedicated output-scan kernel via
+    // emitOutputKernel(), which is invoked from produce() when outputScanMode_=true.
+}
+
+// ─── emitOutputKernel ─────────────────────────────────────────────────────────
+// Generates the "scan the agg HT → emit rows" kernel body.
+// Called in output-scan mode from produce().  Each GPU thread processes one
+// agg HT slot; if occupied, it finalises the aggregates, binds the result IUs,
+// and calls parent->consume() — which applies any HAVING predicate and then
+// writes matching rows to the output columns via PrintTranslator.
+//
+// Callers must add ctx->program.addReturn() after this to close the kernel.
+
+void AggregateTranslator::emitOutputKernel(OperatorTranslator* parent) {
     CodegenContext& cg = ctx->codegen;
     IRProgram& prog    = ctx->program;
 
-    // -- GPU PTX Adaptation: Skip CPU host structures --
-    // We simulate scanning the hash table built in the first phase.
-    
-    // For POC, simulate some number of groups (1 for global, 16 for group by).
-    int64_t numGroups = groupSpecs.empty() ? 1 : 16;
-    IRValueRef totalGroups = prog.addConstInt(numGroups, IRType::Int64);
+    int nKeys      = (int)groupSpecs.size();
+    int nAccSlots  = aggTable->numAccs;
+    int nKeyOff    = (nKeys > 0) ? 1 : 0;   // tag word present only for GROUP BY
+    int strideF    = nKeyOff + nKeys + nAccSlots + 1;
 
-    IRValueRef zero = prog.addConstInt(0, IRType::Int64);
-    IRValueRef one  = prog.addConstInt(1, IRType::Int64);
+    // Thread ID = agg HT slot index.
+    IRValueRef tid = prog.addThreadId();
 
-    uint32_t headerBlk = prog.addBlock("agg_header");
-    uint32_t bodyBlk   = prog.addBlock("agg_body");
-    uint32_t exitBlk   = prog.addBlock("agg_exit");
+    // Guard: tid >= AGG_HT_CAPACITY → skip (we launch exactly AGG_HT_CAPACITY
+    // threads, but the guard is cheap insurance).
+    IRValueRef cap      = prog.addConstInt(AGG_HT_CAPACITY, IRType::Int64);
+    IRValueRef inBounds = prog.addBinary(Opcode::CmpLt, IRType::Bool, tid, cap);
 
-    uint32_t entryBlk = prog.currentBlkIdx;
-    prog.addBranch(headerBlk);
-    prog.setInsertionPoint(prog.currentFnIdx, headerBlk);
+    uint32_t activeBlk = prog.addBlock("agg_out_active");
+    uint32_t doneBlk   = prog.addBlock("agg_out_done");
+    prog.addCondBranch(inBounds, activeBlk, doneBlk);
 
-    IRValueRef idxPhi = prog.addPhi(IRType::Int64, {{zero, entryBlk}, {NullRef, 0}});
-    IRValueRef hasMore = prog.addBinary(Opcode::CmpLt, IRType::Bool, idxPhi, totalGroups);
-    prog.addCondBranch(hasMore, bodyBlk, exitBlk);
+    prog.setInsertionPoint(prog.currentFnIdx, activeBlk);
 
-    prog.setInsertionPoint(prog.currentFnIdx, bodyBlk);
+    // Compute row pointer inside the agg HT region (param[4] + AGG_HT_BASE_OFFSET).
+    IRValueRef htBase   = IRProgram::paramRef(prog.currentFnIdx, 4);
+    IRValueRef htOff    = prog.addConstInt(AGG_HT_BASE_OFFSET, IRType::Int64);
+    IRValueRef htPtr    = prog.addGEP(htBase, htOff);
+    IRValueRef stride   = prog.addConstInt((int64_t)strideF * 8, IRType::Int64);
+    IRValueRef bOff     = prog.addBinary(Opcode::Mul, IRType::Int64, tid, stride);
+    IRValueRef rowPtr   = prog.addGEP(htPtr, bOff);
 
-    // Load group key values and bind to output IUs
-    ConsumerScope outScope;
-    IRValueRef basePtr = prog.addConstInt(0x400000000ULL, IRType::Ptr);
-    IRValueRef stride = prog.addConstInt(aggSpecs.size() * 8, IRType::Int64);
-    IRValueRef byteOffset = prog.addBinary(Opcode::Mul, IRType::Int64, idxPhi, stride);
-    IRValueRef rowPtr = prog.addGEP(basePtr, byteOffset);
+    // Occupied check:
+    //   K=0 (global): check count field at (nAccSlots)*8 (no tag/key fields)
+    //   K>0 (GROUP BY): check tag field at offset 0 (non-zero = occupied)
+    IRValueRef occOff = prog.addConstInt((int64_t)(nKeyOff + nKeys + nAccSlots) * 8, IRType::Int64);
+    IRValueRef occPtr = prog.addGEP(rowPtr, occOff);
+    IRValueRef occ;
+    if (nKeys > 0) {
+        // For GROUP BY: use the tag word (offset 0) — non-zero means slot is claimed
+        IRValueRef tagPtr = rowPtr;  // tag at offset 0
+        occ = prog.addLoad(IRType::Int64, tagPtr);
+    } else {
+        occ = prog.addLoad(IRType::Int64, occPtr);  // global agg: use count field
+    }
+    IRValueRef isOcc  = prog.addBinary(Opcode::CmpNe, IRType::Bool, occ,
+                                        prog.addConstInt(0LL, IRType::Int64));
 
-    // Simulated dummy loads for keys/aggs.
-    for (size_t i = 0; i < groupSpecs.size(); ++i) {
-        IRValueRef keyVal = prog.addConstInt(0, IRType::Int64);
-        outScope.bind(groupSpecs[i].outputIU, makeNonNullSQLValue(keyVal, groupSpecs[i].outputIU->type, cg));
+    uint32_t emitBlk = prog.addBlock("agg_out_emit");
+    prog.addCondBranch(isOcc, emitBlk, doneBlk);
+
+    prog.setInsertionPoint(prog.currentFnIdx, emitBlk);
+
+    // Build the consumer scope: bind group-key IUs and finalised agg output IUs.
+    ConsumerScope scope;
+
+    // Group keys — stored at offsets (nKeyOff + k) * 8
+    for (int k = 0; k < nKeys; ++k) {
+        IRValueRef kPtr = prog.addGEP(rowPtr,
+                                      prog.addConstInt((int64_t)(nKeyOff + k) * 8, IRType::Int64));
+        IRValueRef kVal = prog.addLoad(IRType::Int64, kPtr);
+        scope.bind(groupSpecs[k].outputIU,
+                   makeNonNullSQLValue(kVal, groupSpecs[k].outputIU->type, cg));
     }
 
-    for (size_t i = 0; i < aggSpecs.size(); ++i) {
-        IRValueRef colOffset = prog.addConstInt(i * 8, IRType::Int64);
-        IRValueRef accPtr = prog.addGEP(rowPtr, colOffset);
-        IRValueRef accVal = prog.addLoad(IRType::Int64, accPtr);
-        outScope.bind(aggSpecs[i].outputIU, makeNonNullSQLValue(accVal, aggSpecs[i].outputIU->type, cg));
+    // Aggregate outputs (with finalisation for AVG)
+    for (int ai = 0; ai < (int)aggSpecs.size(); ++ai) {
+        const AggSpec& as = aggSpecs[ai];
+        int physSlot = as.accSlot;
+
+        IRValueRef finalVal;
+        if (as.kind == AggKind::Avg) {
+            // AVG = sum / count  (GPU-side float finalisation)
+            IRValueRef sumPtr = prog.addGEP(rowPtr,
+                prog.addConstInt((int64_t)(nKeyOff + nKeys + physSlot) * 8, IRType::Int64));
+            IRValueRef sumRaw = prog.addLoad(IRType::Int64, sumPtr);
+
+            IRValueRef cntPtr = prog.addGEP(rowPtr,
+                prog.addConstInt((int64_t)(nKeyOff + nKeys + physSlot + 1) * 8, IRType::Int64));
+            IRValueRef cntRaw = prog.addLoad(IRType::Int64, cntPtr);
+
+            IRValueRef sumF = as.isFloat
+                ? prog.addBitcastIntToFloat(sumRaw)   // f64 bits already stored
+                : prog.addSIToFP(sumRaw);             // integer → f64
+            IRValueRef cntF = prog.addSIToFP(cntRaw); // count is always an integer
+
+            IRValueRef quotF = prog.addFDiv(sumF, cntF);
+            finalVal = prog.addBitcastFloatToInt(quotF);  // store result as u64 bits
+        } else {
+            IRValueRef accPtr = prog.addGEP(rowPtr,
+                prog.addConstInt((int64_t)(nKeyOff + nKeys + physSlot) * 8, IRType::Int64));
+            finalVal = prog.addLoad(IRType::Int64, accPtr);
+        }
+
+        scope.bind(as.outputIU,
+                   makeNonNullSQLValue(finalVal, as.outputIU->type, cg));
     }
 
-    if (parentOp) parentOp->consume(outScope, this);
+    // Emit through the parent chain:
+    //   HAVING case:   SelectTranslator → PrintTranslator
+    //   No-HAVING case: PrintTranslator directly
+    // SelectTranslator::consume will call IfStmt, which may change the
+    // insertion point.  After consume() returns we are in the IfStmt merge
+    // block (or still in emitBlk if there was no IfStmt).
+    if (parent) parent->consume(scope, this);
 
-    IRValueRef idxNext = prog.addBinary(Opcode::Add, IRType::Int64, idxPhi, one);
-    uint32_t backEdgeBlk = prog.currentBlkIdx;
-    prog.patchPhiEntry(idxPhi, 1, idxNext, backEdgeBlk);
-    prog.addBranch(headerBlk);
-
-    prog.setInsertionPoint(prog.currentFnIdx, exitBlk);
+    // From the current block (emitBlk or IfStmt merge), jump to done.
+    prog.addBranch(doneBlk);
+    prog.setInsertionPoint(prog.currentFnIdx, doneBlk);
+    // Caller adds addReturn() to doneBlk.
 }

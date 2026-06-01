@@ -85,9 +85,9 @@ HashJoinTranslator::HashJoinTranslator(CompilationContext& ctx,
 
 void HashJoinTranslator::produce(OperatorTranslator* p) {
     parent = p;
-    // Phase 1: build — ask build side to produce; we'll intercept in consume()
-    buildSide->produce(this);
-    // Phase 2: probe — ask probe side to produce
+    if (!probeOnly_) {
+        buildSide->produce(this);
+    }
     probeSide->produce(this);
 }
 
@@ -110,104 +110,212 @@ void HashJoinTranslator::consume(ConsumerScope& scope,
     }
 }
 
+// ── Join HT linked-list layout constants are in hash_join_translator.hpp ────────
+// (HJ_CAPACITY, HJ_POOL_CTR_OFF, HJ_POOL_START)
+
 void HashJoinTranslator::consumeBuildSide(ConsumerScope& scope) {
     CodegenContext& cg = ctx->codegen;
     IRProgram& prog    = ctx->program;
 
-    // Collect build key SQLValues
     std::vector<SQLValue> keyVals;
     for (IU* k : buildKeys) keyVals.push_back(scope.get(k));
-
-    // Collect payload SQLValues
     std::vector<SQLValue> payloadVals;
     for (IU* p : buildPayloadIUs) payloadVals.push_back(scope.get(p));
 
-    // -- GPU PTX Adaptation --
-    // Compute hash
-    UInt64 hash = hashValues(cg, keyVals);
-    
-    // Compute bucket index and write to simulated global memory Hash Table
-    IRValueRef basePtr = prog.addConstInt(0x500000000ULL, IRType::Ptr);
-    IRValueRef capacity = prog.addConstInt(1024, IRType::Int64);
-    IRValueRef slotIndex = prog.addBinary(Opcode::Rem, IRType::Int64, hash.ref, capacity);
-    
-    IRValueRef stride = prog.addConstInt((keyVals.size() + payloadVals.size()) * 8, IRType::Int64);
-    IRValueRef byteOffset = prog.addBinary(Opcode::Mul, IRType::Int64, slotIndex, stride);
-    IRValueRef rowPtr = prog.addGEP(basePtr, byteOffset);
+    int nKeys    = (int)keyVals.size();
+    int nPayload = (int)payloadVals.size();
+    int rowFields = nKeys + nPayload + 1;  // +1 for "next" pointer
 
-    int colIdx = 0;
-    for (size_t i = 0; i < keyVals.size(); ++i) {
-        IRValueRef accPtr = prog.addGEP(rowPtr, prog.addConstInt(colIdx * 8, IRType::Int64));
-        prog.addStore(accPtr, keyVals[i].valueRef);
-        colIdx++;
+    IRValueRef htBase = prog.addGEP(IRProgram::paramRef(prog.currentFnIdx, 4),
+                                    prog.addConstInt(htBaseOffset_, IRType::Int64));
+
+    // Atomically claim a slot in the row pool
+    IRValueRef ctrPtr   = prog.addGEP(htBase, prog.addConstInt(HJ_POOL_CTR_OFF, IRType::Int64));
+    IRValueRef poolIdx  = prog.addAtomicAdd(ctrPtr, prog.addConstInt(1, IRType::Int64));
+
+    // Compute row pointer in pool
+    IRValueRef rowStride = prog.addConstInt(rowFields * 8, IRType::Int64);
+    IRValueRef rowOff    = prog.addBinary(Opcode::Mul, IRType::Int64, poolIdx, rowStride);
+    IRValueRef poolBase  = prog.addGEP(htBase, prog.addConstInt(HJ_POOL_START, IRType::Int64));
+    IRValueRef rowPtr    = prog.addGEP(poolBase, rowOff);
+
+    // Store keys
+    for (int i = 0; i < nKeys; ++i) {
+        IRValueRef p = prog.addGEP(rowPtr, prog.addConstInt(i * 8, IRType::Int64));
+        prog.addStore(p, keyVals[i].valueRef);
     }
-    for (size_t i = 0; i < payloadVals.size(); ++i) {
-        IRValueRef accPtr = prog.addGEP(rowPtr, prog.addConstInt(colIdx * 8, IRType::Int64));
-        prog.addStore(accPtr, payloadVals[i].valueRef);
-        colIdx++;
+    // Store payload
+    for (int i = 0; i < nPayload; ++i) {
+        IRValueRef p = prog.addGEP(rowPtr, prog.addConstInt((nKeys + i) * 8, IRType::Int64));
+        prog.addStore(p, payloadVals[i].valueRef);
     }
+
+    // Prepend row to the bucket linked list via atomicExch
+    UInt64 hash    = hashValues(cg, keyVals);
+    IRValueRef slot = prog.addBinary(Opcode::And, IRType::Int64, hash.ref,
+                                     prog.addConstInt(HJ_CAPACITY - 1, IRType::Int64));
+    IRValueRef headOff  = prog.addBinary(Opcode::Mul, IRType::Int64, slot,
+                                          prog.addConstInt(8, IRType::Int64));
+    IRValueRef headPtr  = prog.addGEP(htBase, headOff);
+    IRValueRef oldHead  = prog.addAtomicExch(headPtr, poolIdx);
+
+    // Store old_head as "next" pointer in the new row
+    IRValueRef nextPtr = prog.addGEP(rowPtr, prog.addConstInt((nKeys + nPayload) * 8, IRType::Int64));
+    prog.addStore(nextPtr, oldHead);
 }
+
 void HashJoinTranslator::consumeProbeSide(ConsumerScope& scope) {
     CodegenContext& cg = ctx->codegen;
     IRProgram& prog    = ctx->program;
 
+    const bool isSemi     = (joinType == JoinType::LeftSemi);
+    const bool isAntiSemi = (joinType == JoinType::LeftAntiSemi);
+
     std::vector<SQLValue> probeKeyVals;
     for (IU* k : probeKeys) probeKeyVals.push_back(scope.get(k));
 
-    // -- GPU PTX Adaptation --
-    // Compute hash
-    UInt64 hash = hashValues(cg, probeKeyVals);
-    
-    // Compute bucket index and probe simulated global memory Hash Table
-    IRValueRef basePtr = prog.addConstInt(0x500000000ULL, IRType::Ptr);
-    IRValueRef capacity = prog.addConstInt(1024, IRType::Int64);
-    IRValueRef slotIndex = prog.addBinary(Opcode::Rem, IRType::Int64, hash.ref, capacity);
-    
-    IRValueRef stride = prog.addConstInt((buildKeys.size() + buildPayloadIUs.size()) * 8, IRType::Int64);
-    IRValueRef byteOffset = prog.addBinary(Opcode::Mul, IRType::Int64, slotIndex, stride);
-    IRValueRef rowPtr = prog.addGEP(basePtr, byteOffset);
+    // semiFilterProbeVal: value from probe side for the correlated <> filter
+    IRValueRef semiFilterProbeVal = NullRef;
+    if ((isSemi || isAntiSemi) && semiFilterProbeIU)
+        semiFilterProbeVal = scope.get(semiFilterProbeIU).valueRef;
 
-    // Simulate match count = 1 for the POC
-    IRValueRef zero = prog.addConstInt(0, IRType::Int64);
-    IRValueRef one = prog.addConstInt(1, IRType::Int64);
+    int nKeys    = (int)buildKeys.size();
+    int nPayload = (int)buildPayloadIUs.size();
+    int rowFields = nKeys + nPayload + 1;
 
-    uint32_t headerBlk = prog.addBlock("hj_match_header");
-    uint32_t bodyBlk   = prog.addBlock("hj_match_body");
-    uint32_t exitBlk   = prog.addBlock("hj_match_exit");
+    IRValueRef htBase = prog.addGEP(IRProgram::paramRef(prog.currentFnIdx, 4),
+                                    prog.addConstInt(htBaseOffset_, IRType::Int64));
 
-    uint32_t entryBlk = prog.currentBlkIdx;
-    prog.addBranch(headerBlk);
-    prog.setInsertionPoint(prog.currentFnIdx, headerBlk);
+    // Load the head pointer for the probe key's bucket
+    UInt64 hash      = hashValues(cg, probeKeyVals);
+    IRValueRef slot  = prog.addBinary(Opcode::And, IRType::Int64, hash.ref,
+                                      prog.addConstInt(HJ_CAPACITY - 1, IRType::Int64));
+    IRValueRef headOff = prog.addBinary(Opcode::Mul, IRType::Int64, slot,
+                                         prog.addConstInt(8, IRType::Int64));
+    IRValueRef headPtr  = prog.addGEP(htBase, headOff);
+    IRValueRef firstIdx = prog.addLoad(IRType::Int64, headPtr);
 
-    IRValueRef idxPhi = prog.addPhi(IRType::Int64, {{zero, entryBlk}, {NullRef, 0}});
-    IRValueRef hasMore = prog.addBinary(Opcode::CmpLt, IRType::Bool, idxPhi, one);
-    prog.addCondBranch(hasMore, bodyBlk, exitBlk);
+    IRValueRef rowStride = prog.addConstInt(rowFields * 8, IRType::Int64);
+    IRValueRef poolBase  = prog.addGEP(htBase, prog.addConstInt(HJ_POOL_START, IRType::Int64));
+    IRValueRef negOne    = prog.addConstInt(-1LL, IRType::Int64);
 
-    prog.setInsertionPoint(prog.currentFnIdx, bodyBlk);
+    // ── Linked-list traversal loop ──────────────────────────────────────────────
+    // Block layout:
+    //   entryBlk  → loopHdrBlk
+    //   loopHdrBlk → loopBodyBlk | loopExitBlk
+    //   loopBodyBlk → matchBlk | loopContBlk          (key equality check)
+    //   matchBlk    → realMatchBlk | loopContBlk       (inequality filter)
+    //   realMatchBlk → loopExitBlk (semi/anti) | loopContBlk (inner)
+    //   loopContBlk → loopHdrBlk
+    //   loopExitBlk : anti-semi emits here if no real match was found
+    uint32_t entryBlk     = prog.currentBlkIdx;
+    uint32_t loopHdrBlk   = prog.addBlock("hj_loop_hdr");
+    uint32_t loopBodyBlk  = prog.addBlock("hj_loop_body");
+    uint32_t matchBlk     = prog.addBlock("hj_match");
+    uint32_t realMatchBlk = prog.addBlock("hj_real_match");
+    uint32_t loopContBlk  = prog.addBlock("hj_loop_cont");
+    uint32_t loopExitBlk  = prog.addBlock("hj_loop_exit");
 
-    ConsumerScope joinScope;
-    joinScope.mergeFrom(scope);
+    prog.addBranch(loopHdrBlk);
+    prog.setInsertionPoint(prog.currentFnIdx, loopHdrBlk);
 
-    int colIdx = 0;
-    for (size_t i = 0; i < buildKeys.size(); ++i) {
-        IRValueRef accPtr = prog.addGEP(rowPtr, prog.addConstInt(colIdx * 8, IRType::Int64));
-        IRValueRef kVal = prog.addLoad(IRType::Int64, accPtr);
-        joinScope.bind(buildKeys[i], makeNonNullSQLValue(kVal, buildKeys[i]->type, cg));
-        colIdx++;
+    // idx = phi(firstIdx [entryBlk], idxNext [loopContBlk — patched later])
+    IRValueRef idxPhi = prog.addPhi(IRType::Int64,
+                                    {{firstIdx, entryBlk}, {NullRef, 0}});
+    IRValueRef isValid = prog.addBinary(Opcode::CmpNe, IRType::Bool, idxPhi, negOne);
+    prog.addCondBranch(isValid, loopBodyBlk, loopExitBlk);
+
+    // ── loopBodyBlk: compute row pointer, load build keys, key equality check ──
+    prog.setInsertionPoint(prog.currentFnIdx, loopBodyBlk);
+
+    IRValueRef rowOff = prog.addBinary(Opcode::Mul, IRType::Int64, idxPhi, rowStride);
+    IRValueRef rowPtr = prog.addGEP(poolBase, rowOff);
+
+    std::vector<IRValueRef> loadedBuildKeys;
+    for (int i = 0; i < nKeys; ++i) {
+        IRValueRef kPtr = prog.addGEP(rowPtr, prog.addConstInt(i * 8, IRType::Int64));
+        loadedBuildKeys.push_back(prog.addLoad(IRType::Int64, kPtr));
     }
-    for (size_t i = 0; i < buildPayloadIUs.size(); ++i) {
-        IRValueRef accPtr = prog.addGEP(rowPtr, prog.addConstInt(colIdx * 8, IRType::Int64));
-        IRValueRef pVal = prog.addLoad(IRType::Int64, accPtr);
-        joinScope.bind(buildPayloadIUs[i], makeNonNullSQLValue(pVal, buildPayloadIUs[i]->type, cg));
-        colIdx++;
+
+    IRValueRef matchPred = prog.addConstBool(true);
+    for (int i = 0; i < nKeys; ++i) {
+        IRValueRef eq = prog.addBinary(Opcode::CmpEq, IRType::Bool,
+                                       loadedBuildKeys[i], probeKeyVals[i].valueRef);
+        matchPred = prog.addBinary(Opcode::LAnd, IRType::Bool, matchPred, eq);
+    }
+    prog.addCondBranch(matchPred, matchBlk, loopContBlk);
+
+    // ── matchBlk: apply the correlated <> inequality filter (for semi-joins) ───
+    prog.setInsertionPoint(prog.currentFnIdx, matchBlk);
+    if ((isSemi || isAntiSemi) && semiFilterBuildIU && semiFilterProbeVal != NullRef) {
+        // Load the stored filter value (last payload slot)
+        IRValueRef fPtr = prog.addGEP(rowPtr, prog.addConstInt(nKeys * 8, IRType::Int64));
+        IRValueRef fVal = prog.addLoad(IRType::Int64, fPtr);
+        // Condition: build.filter != probe.filter  →  genuine match
+        IRValueRef genuine = prog.addBinary(Opcode::CmpNe, IRType::Bool, fVal, semiFilterProbeVal);
+        prog.addCondBranch(genuine, realMatchBlk, loopContBlk);
+    } else {
+        prog.addBranch(realMatchBlk);
     }
 
-    if (parent) parent->consume(joinScope, this);
+    // ── realMatchBlk: handle a genuine key-match (with optional filter passed) ─
+    prog.setInsertionPoint(prog.currentFnIdx, realMatchBlk);
+    if (isSemi) {
+        // Emit the probe row exactly once, then exit the loop
+        ConsumerScope semiScope;
+        semiScope.mergeFrom(scope);
+        if (parent) parent->consume(semiScope, this);
+        prog.addBranch(loopExitBlk);
+    } else if (isAntiSemi) {
+        // Mark that a match was found: exit the loop early
+        prog.addBranch(loopExitBlk);
+    } else {
+        // Inner / LeftOuter: emit a joined row for every match
+        ConsumerScope joinScope;
+        joinScope.mergeFrom(scope);
+        for (int i = 0; i < nKeys; ++i)
+            joinScope.bind(buildKeys[i],
+                           makeNonNullSQLValue(loadedBuildKeys[i], buildKeys[i]->type, cg));
+        for (int i = 0; i < nPayload; ++i) {
+            IRValueRef pPtr = prog.addGEP(rowPtr, prog.addConstInt((nKeys + i) * 8, IRType::Int64));
+            IRValueRef pVal = prog.addLoad(IRType::Int64, pPtr);
+            joinScope.bind(buildPayloadIUs[i],
+                           makeNonNullSQLValue(pVal, buildPayloadIUs[i]->type, cg));
+        }
+        if (parent) parent->consume(joinScope, this);
+        prog.addBranch(loopContBlk);
+    }
 
-    IRValueRef idxNext = prog.addBinary(Opcode::Add, IRType::Int64, idxPhi, one);
-    uint32_t backEdgeBlk = prog.currentBlkIdx;
-    prog.patchPhiEntry(idxPhi, 1, idxNext, backEdgeBlk);
-    prog.addBranch(headerBlk);
+    // ── loopContBlk: advance loop index ───────────────────────────────────────
+    prog.setInsertionPoint(prog.currentFnIdx, loopContBlk);
+    IRValueRef nextPtr = prog.addGEP(rowPtr,
+                                     prog.addConstInt((nKeys + nPayload) * 8, IRType::Int64));
+    IRValueRef idxNext = prog.addLoad(IRType::Int64, nextPtr);
+    prog.patchPhiEntry(idxPhi, 1, idxNext, loopContBlk);
+    prog.addBranch(loopHdrBlk);
 
-    prog.setInsertionPoint(prog.currentFnIdx, exitBlk);
+    // ── loopExitBlk: anti-semi emits if no real match was found ───────────────
+    prog.setInsertionPoint(prog.currentFnIdx, loopExitBlk);
+    if (isAntiSemi) {
+        // Predecessors:
+        //   loopHdrBlk  (normal exit: idx==-1, no match found or all matches were false-positives)
+        //   realMatchBlk (early exit: a real match WAS found → don't emit)
+        //
+        // We need to distinguish these two cases with a PHI node.
+        IRValueRef matchWasFound = prog.addPhi(IRType::Bool,
+            {{prog.addConstBool(false), loopHdrBlk},   // normal exit → no match
+             {prog.addConstBool(true),  realMatchBlk}}); // early exit  → match found
+        IRValueRef noMatch = prog.addUnary(Opcode::LNot, IRType::Bool, matchWasFound);
+        uint32_t emitBlk = prog.addBlock("anti_semi_emit");
+        uint32_t skipBlk = prog.addBlock("anti_semi_skip");
+        prog.addCondBranch(noMatch, emitBlk, skipBlk);
+
+        prog.setInsertionPoint(prog.currentFnIdx, emitBlk);
+        if (parent) parent->consume(scope, this);
+        prog.addBranch(skipBlk);
+
+        prog.setInsertionPoint(prog.currentFnIdx, skipBlk);
+        // Execution continues here after the entire semi-join
+    }
+    // For Inner/LeftSemi: execution continues here with the post-loop context
 }

@@ -45,24 +45,28 @@ namespace SQLRuntime {
     inline double   i64_to_f64(int64_t v) { double d; std::memcpy(&d, &v, 8); return d; }
     inline int64_t  f64_to_i64(double d)  { int64_t v; std::memcpy(&v, &d, 8); return v; }
 
-    static int64_t fadd(int64_t a, int64_t b) { return f64_to_i64(i64_to_f64(a) + i64_to_f64(b)); }
-    static int64_t fsub(int64_t a, int64_t b) { return f64_to_i64(i64_to_f64(a) - i64_to_f64(b)); }
-    static int64_t fmul(int64_t a, int64_t b) { return f64_to_i64(i64_to_f64(a) * i64_to_f64(b)); }
-    static int64_t fdiv(int64_t a, int64_t b) {
+    // ALL functions are `inline` (not `static`) so every translation unit that
+    // includes this header shares the SAME function address after linking.
+    // Using `static` would give each TU its own private copy at a different
+    // address, breaking the pointer-comparison in llvm_ptx_backend.cpp.
+    inline int64_t fadd(int64_t a, int64_t b) { return f64_to_i64(i64_to_f64(a) + i64_to_f64(b)); }
+    inline int64_t fsub(int64_t a, int64_t b) { return f64_to_i64(i64_to_f64(a) - i64_to_f64(b)); }
+    inline int64_t fmul(int64_t a, int64_t b) { return f64_to_i64(i64_to_f64(a) * i64_to_f64(b)); }
+    inline int64_t fdiv(int64_t a, int64_t b) {
         double db = i64_to_f64(b);
         return db != 0.0 ? f64_to_i64(i64_to_f64(a) / db) : 0;
     }
-    static int64_t fneg(int64_t a) { return f64_to_i64(-i64_to_f64(a)); }
-    static int64_t flt(int64_t a, int64_t b)  { return i64_to_f64(a) <  i64_to_f64(b) ? 1 : 0; }
-    static int64_t fle(int64_t a, int64_t b)  { return i64_to_f64(a) <= i64_to_f64(b) ? 1 : 0; }
-    static int64_t fgt(int64_t a, int64_t b)  { return i64_to_f64(a) >  i64_to_f64(b) ? 1 : 0; }
-    static int64_t fge(int64_t a, int64_t b)  { return i64_to_f64(a) >= i64_to_f64(b) ? 1 : 0; }
-    static int64_t feq(int64_t a, int64_t b)  { return i64_to_f64(a) == i64_to_f64(b) ? 1 : 0; }
-    static int64_t fne(int64_t a, int64_t b)  { return i64_to_f64(a) != i64_to_f64(b) ? 1 : 0; }
-    static int64_t idiv(int64_t a, int64_t b) { return b != 0 ? a / b : 0; }
-    static int64_t imod(int64_t a, int64_t b) { return b != 0 ? a % b : 0; }
-    static int64_t ineg(int64_t a) { return -a; }
-    static int64_t itof(int64_t a) {
+    inline int64_t fneg(int64_t a) { return f64_to_i64(-i64_to_f64(a)); }
+    inline int64_t flt(int64_t a, int64_t b)  { return i64_to_f64(a) <  i64_to_f64(b) ? 1 : 0; }
+    inline int64_t fle(int64_t a, int64_t b)  { return i64_to_f64(a) <= i64_to_f64(b) ? 1 : 0; }
+    inline int64_t fgt(int64_t a, int64_t b)  { return i64_to_f64(a) >  i64_to_f64(b) ? 1 : 0; }
+    inline int64_t fge(int64_t a, int64_t b)  { return i64_to_f64(a) >= i64_to_f64(b) ? 1 : 0; }
+    inline int64_t feq(int64_t a, int64_t b)  { return i64_to_f64(a) == i64_to_f64(b) ? 1 : 0; }
+    inline int64_t fne(int64_t a, int64_t b)  { return i64_to_f64(a) != i64_to_f64(b) ? 1 : 0; }
+    inline int64_t idiv(int64_t a, int64_t b) { return b != 0 ? a / b : 0; }
+    inline int64_t imod(int64_t a, int64_t b) { return b != 0 ? a % b : 0; }
+    inline int64_t ineg(int64_t a) { return -a; }
+    inline int64_t itof(int64_t a) {
         double d = static_cast<double>(a);
         int64_t bits;
         std::memcpy(&bits, &d, sizeof(bits));

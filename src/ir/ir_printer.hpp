@@ -143,6 +143,41 @@ inline void printInstruction(const IRProgram& prog, IRValueRef ref,
                 << " [" << fmtRef(prog, aa->ptr) << "], " << fmtRef(prog, aa->val) << "\n";
             break;
         }
+        case Opcode::AtomicAddF64: {
+            const AtomicAddInstr* aa = reinterpret_cast<const AtomicAddInstr*>(h);
+            out << "  " << resultStr << " = atomic_add_f64 " << irTypeName(rt)
+                << " [" << fmtRef(prog, aa->ptr) << "], " << fmtRef(prog, aa->val) << "\n";
+            break;
+        }
+        case Opcode::AtomicMin: {
+            const AtomicAddInstr* aa = reinterpret_cast<const AtomicAddInstr*>(h);
+            out << "  " << resultStr << " = atomic_min " << irTypeName(rt)
+                << " [" << fmtRef(prog, aa->ptr) << "], " << fmtRef(prog, aa->val) << "\n";
+            break;
+        }
+        case Opcode::AtomicMax: {
+            const AtomicAddInstr* aa = reinterpret_cast<const AtomicAddInstr*>(h);
+            out << "  " << resultStr << " = atomic_max " << irTypeName(rt)
+                << " [" << fmtRef(prog, aa->ptr) << "], " << fmtRef(prog, aa->val) << "\n";
+            break;
+        }
+        case Opcode::AtomicExch: {
+            const AtomicAddInstr* aa = reinterpret_cast<const AtomicAddInstr*>(h);
+            out << "  " << resultStr << " = atomic_exch " << irTypeName(rt)
+                << " [" << fmtRef(prog, aa->ptr) << "], " << fmtRef(prog, aa->val) << "\n";
+            break;
+        }
+        case Opcode::AtomicCAS: {
+            const AtomicCASInstr* ca = reinterpret_cast<const AtomicCASInstr*>(h);
+            out << "  " << resultStr << " = atomic_cas " << irTypeName(rt)
+                << " [" << fmtRef(prog, ca->ptr) << "], "
+                << fmtRef(prog, ca->expected) << ", " << fmtRef(prog, ca->desired) << "\n";
+            break;
+        }
+        case Opcode::SIToFP:   unOp("sitofp");   break;
+        case Opcode::FDiv:     binOp("fdiv");     break;
+        case Opcode::BitcastIntToFloat: unOp("bitcast_i2f"); break;
+        case Opcode::BitcastFloatToInt: unOp("bitcast_f2i"); break;
     }
 }
 

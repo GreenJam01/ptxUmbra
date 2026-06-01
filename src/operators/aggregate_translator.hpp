@@ -8,6 +8,14 @@
 #include "operator_base.hpp"
 #include "../codegen/sql_value.hpp"
 #include <vector>
+
+// ── Shared GPU HT buffer layout (param[4] in every kernel) ──────────────────────
+// [0 .. AGG_HT_BASE_OFFSET)       join HT region  (up to 8 joins × 128 MB each)
+// [AGG_HT_BASE_OFFSET .. total)   agg HT region   (AGG_HT_CAPACITY slots)
+static constexpr int64_t AGG_HT_CAPACITY    = 1 << 21;                // 2097152 slots (SF1 Q18 ~1.5M groups)
+static constexpr int64_t AGG_HT_BASE_OFFSET = 1024LL * 1024 * 1024;  // 1 GB (8 × 128 MB)
+// Agg HT: 2M slots × up to ~20 fields × 8 bytes ≈ 320 MB; reserve 512 MB
+static constexpr int64_t GPU_HT_TOTAL_BYTES = 1024LL * 1024 * 1024 + 512LL * 1024 * 1024;
 #include <unordered_map>
 #include <unordered_set>
 #include <functional>
@@ -91,6 +99,28 @@ public:
     size_t numAggSpecs()   const { return aggSpecs.size(); }
     size_t numGroupSpecs() const { return groupSpecs.size(); }
 
+    RuntimeAggTable* getAggTable()    const { return aggTable; }
+    int getNumGroupKeys()             const { return (int)groupSpecs.size(); }
+    int getHtCapacity()               const { return (int)AGG_HT_CAPACITY; }
+    int getHtStrideFields()           const {
+        int K = (int)groupSpecs.size();
+        int A = aggTable->numAccs;
+        // K=0 (global): [acc_0..acc_{A-1}][count]          = A+1 fields
+        // K>0 (GROUP BY): [tag][key_0..key_{K-1}][acc_0..acc_{A-1}][count] = K+A+2 fields
+        return (K > 0) ? (K + A + 2) : (A + 1);
+    }
+
+    // ── Two-kernel support ────────────────────────────────────────────────────
+    // When outputScanMode_ is true, produce() emits the "output scan" kernel:
+    // each GPU thread reads one agg-HT slot, applies any parent filter (HAVING),
+    // and writes matching rows to out_cols via the PrintTranslator chain.
+    void setOutputScanMode(bool v) { outputScanMode_ = v; }
+
+    // Emit the "scan the agg HT and emit rows" IR into the current kernel.
+    // parent is the operator above us (SelectTranslator for HAVING, or
+    // PrintTranslator directly when there is no HAVING).
+    void emitOutputKernel(OperatorTranslator* parent);
+
 private:
     OperatorTranslator* childOperator;
     OperatorTranslator* parentOp = nullptr;
@@ -100,6 +130,8 @@ private:
 
     void consumeChild(ConsumerScope& scope);
     void emitOutput();
+
+    bool outputScanMode_ = false;
 
     std::vector<int64_t> keyBuf_;
     std::vector<int64_t> accBuf_;

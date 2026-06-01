@@ -108,8 +108,19 @@ enum class Opcode : uint8_t {
     IsNull,       // unary Bool → Bool (identity for nullable propagation)
 
     // SIMT / GPU
-    ThreadId,     // () -> Int64
-    AtomicAdd,    // (ptr, val) -> Int64
+    ThreadId,      // () -> Int64
+    AtomicAdd,     // (ptr, val) -> Int64 (fetch-and-add, integer u64)
+    AtomicAddF64,  // (ptr, val) -> Double (fetch-and-add, float f64)
+    AtomicMin,     // (ptr, val) -> Int64 (fetch-and-min, signed)
+    AtomicMax,     // (ptr, val) -> Int64 (fetch-and-max, signed)
+    AtomicExch,    // (ptr, val) -> Int64 (exchange — returns old value)
+    AtomicCAS,     // (ptr, expected, desired) -> Int64 (CAS — returns old value)
+
+    // Floating-point (for AVG finalisation in the agg output-scan kernel)
+    SIToFP,            // (s64) -> f64   signed integer → double
+    FDiv,              // (f64, f64) -> f64   floating-point divide
+    BitcastIntToFloat, // (s64) -> f64   reinterpret u64 bits as f64
+    BitcastFloatToInt, // (f64) -> s64   reinterpret f64 bits as s64
 };
 
 // ─── Instruction structs ──────────────────────────────────────────────────────
@@ -203,6 +214,15 @@ struct AtomicAddInstr {
     IRValueRef val;
 };
 
+// AtomicCAS: atomic compare-and-swap  (*ptr == expected ? *ptr = desired : no-op)
+//            returns the OLD value of *ptr
+struct AtomicCASInstr {
+    Opcode op; IRType resultType;
+    IRValueRef ptr;
+    IRValueRef expected;
+    IRValueRef desired;
+};
+
 // ─── Basic block ──────────────────────────────────────────────────────────────
 struct BasicBlock {
     std::string name;
@@ -270,6 +290,17 @@ public:
                        std::vector<IRValueRef> args);
     IRValueRef addThreadId();
     IRValueRef addAtomicAdd(IRValueRef ptr, IRValueRef val);
+    IRValueRef addAtomicAddF64(IRValueRef ptr, IRValueRef val);  // float64 atomic add
+    IRValueRef addAtomicMin(IRValueRef ptr, IRValueRef val);
+    IRValueRef addAtomicMax(IRValueRef ptr, IRValueRef val);
+    IRValueRef addAtomicExch(IRValueRef ptr, IRValueRef val); // atomic exchange
+    IRValueRef addAtomicCAS(IRValueRef ptr, IRValueRef expected, IRValueRef desired); // CAS
+
+    // Float ops for AVG finalisation
+    IRValueRef addSIToFP(IRValueRef val);
+    IRValueRef addFDiv(IRValueRef a, IRValueRef b);
+    IRValueRef addBitcastIntToFloat(IRValueRef val);
+    IRValueRef addBitcastFloatToInt(IRValueRef val);
 
     // Patch a PHI entry in-place (entry must already be allocated with a slot).
     // Use only when the PHI was created with a placeholder entry for the back-edge.

@@ -34,7 +34,7 @@ struct PlanResult {
 
 class QueryPlanner {
 public:
-    QueryPlanner(CompilationContext& ctx, const SQLCatalog& catalog)
+    QueryPlanner(CompilationContext& ctx, SQLCatalog& catalog)
         : ctx(ctx), catalog(catalog) {}
 
     // Main entry point: plan a parsed SELECT statement.
@@ -43,7 +43,7 @@ public:
 
 private:
     CompilationContext& ctx;
-    const SQLCatalog&   catalog;
+    SQLCatalog&         catalog;   // non-const: plan-time Substring interning
 
     // alias → ScanTranslator
     std::unordered_map<std::string, ScanTranslator*> scans;
@@ -54,6 +54,14 @@ private:
     std::unordered_map<const AggFuncExpr*, IU*> aggOutputMap;
     // Maps scan IU → group-key output IU (for post-agg column resolution)
     std::unordered_map<IU*, IU*> groupKeyRemap;
+
+    // Cache for Substring plan-time expansion:
+    //   key = "alias:col:from1:len"
+    //   value = map from source-column-hash → substring-hash
+    // Populated when a SUBSTRING(col FROM n FOR m) IN (...) WHERE clause is expanded.
+    // Consumed by SUBSTRING evalExpr to avoid re-enumerating all strings.
+    std::unordered_map<std::string,
+                       std::unordered_map<int64_t,int64_t>> substringExpandCache_;
 
     // Resolve a ColumnRef to an IU.
     // If tableAlias is empty, tries all scans.

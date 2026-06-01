@@ -43,4 +43,5 @@ public:
     // Introspection for EXPLAIN / operator tree printing
     const std::string& tableName() const { return table->name; }
     size_t numOutputIUs() const { return colIUs.size(); }
+    const InMemoryTable* getTable() const { return table; }
 };

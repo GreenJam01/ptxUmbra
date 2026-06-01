@@ -13,6 +13,17 @@
 #include "operator_base.hpp"
 #include <unordered_map>
 
+// ── GPU join HT layout constants (shared between hash_join_translator and sql_runner) ──
+// param[4] join region: [0..HJ_CAPACITY*8) = head array; [HJ_POOL_CTR_OFF] = counter;
+// [HJ_POOL_START..] = row pool (key0..keyK, pay0..payP, next each × 8 bytes).
+static constexpr int64_t HJ_CAPACITY     = 1024;
+static constexpr int64_t HJ_POOL_CTR_OFF = HJ_CAPACITY * 8;      // 8192
+static constexpr int64_t HJ_POOL_START   = HJ_CAPACITY * 8 + 8;  // 8200
+
+// Each join gets its own 128 MB region inside param[4].  Up to 8 joins fit before
+// the agg HT region at AGG_HT_BASE_OFFSET (1 GB in aggregate_translator.hpp).
+// 128 MB accommodates a 600K-row lineitem build side with all 16 columns × 8 bytes/field.
+static constexpr int64_t PER_JOIN_HT_BYTES = 128LL * 1024 * 1024;
 
 // Runtime hash table entry (precompiled, called via proxy)
 struct HTEntry {
@@ -96,6 +107,15 @@ public:
     void produceBuildKernel(OperatorTranslator* parent);
     void produceProbeKernel(OperatorTranslator* parent);
 
+    // When true, produce() skips the build phase (used when a parent agg-wrapper
+    // is generating a probe-only kernel after the build kernel already ran).
+    void setProbeOnly(bool v) { probeOnly_ = v; }
+
+    // Offset (in bytes) from param[4] base to this join's HT region.
+    // Assigned by sql_runner before code generation to give each join a unique slice.
+    void setHtBaseOffset(int64_t off) { htBaseOffset_ = off; }
+    int64_t getHtBaseOffset() const   { return htBaseOffset_; }
+
     // Introspection for EXPLAIN / operator tree printing
     OperatorTranslator* buildSideOp() const { return buildSide; }
     OperatorTranslator* probeSideOp() const { return probeSide; }
@@ -104,6 +124,9 @@ public:
 private:
     void consumeBuildSide(ConsumerScope& scope);
     void consumeProbeSide(ConsumerScope& scope);
+
+    bool    probeOnly_     = false;
+    int64_t htBaseOffset_  = 0;
 
     std::vector<int64_t> buildKeyBuf_;
     std::vector<int64_t> buildPayBuf_;

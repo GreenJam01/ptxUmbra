@@ -45,6 +45,23 @@ add_executable(umbra
 target_compile_definitions(umbra PRIVATE ASMJIT_STATIC)
 target_include_directories(umbra PRIVATE src/ ${ASMJIT_ROOT})
 
+# CUDA Driver API (optional — only links if found)
+find_path(CUDA_INCLUDE_DIR cuda.h
+    PATHS /usr/local/cuda/include /usr/cuda/include /usr/local/cuda-12/include
+          /usr/local/cuda-11/include)
+find_library(CUDA_DRIVER_LIB cuda
+    PATHS /usr/local/cuda/lib64 /usr/cuda/lib64 /usr/lib/x86_64-linux-gnu
+          /usr/local/cuda/lib /usr/lib64)
+
+if(CUDA_INCLUDE_DIR AND CUDA_DRIVER_LIB)
+    message(STATUS "CUDA found: ${CUDA_INCLUDE_DIR}, ${CUDA_DRIVER_LIB}")
+    target_include_directories(umbra PRIVATE ${CUDA_INCLUDE_DIR})
+    target_link_libraries(umbra PRIVATE ${CUDA_DRIVER_LIB})
+    target_compile_definitions(umbra PRIVATE HAVE_CUDA=1)
+else()
+    message(STATUS "CUDA Driver API not found — GPU execution disabled")
+endif()
+
 set_target_properties(umbra PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/bin
     OUTPUT_NAME umbra
@@ -57,7 +74,46 @@ add_executable(umbra_tests
 )
 target_compile_definitions(umbra_tests PRIVATE ASMJIT_STATIC)
 target_include_directories(umbra_tests PRIVATE src/ ${ASMJIT_ROOT})
+if(CUDA_INCLUDE_DIR AND CUDA_DRIVER_LIB)
+    target_include_directories(umbra_tests PRIVATE ${CUDA_INCLUDE_DIR})
+    target_link_libraries(umbra_tests PRIVATE ${CUDA_DRIVER_LIB})
+    target_compile_definitions(umbra_tests PRIVATE HAVE_CUDA=1)
+endif()
 set_target_properties(umbra_tests PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/bin
     OUTPUT_NAME umbra_tests
+)
+
+add_executable(tpch_runner
+    tests/tpch_runner.cpp
+    ${CORE_SRCS}
+    ${ASMJIT_ALL_SRCS}
+)
+target_compile_definitions(tpch_runner PRIVATE ASMJIT_STATIC)
+target_include_directories(tpch_runner PRIVATE src/ ${ASMJIT_ROOT})
+if(CUDA_INCLUDE_DIR AND CUDA_DRIVER_LIB)
+    target_include_directories(tpch_runner PRIVATE ${CUDA_INCLUDE_DIR})
+    target_link_libraries(tpch_runner PRIVATE ${CUDA_DRIVER_LIB})
+    target_compile_definitions(tpch_runner PRIVATE HAVE_CUDA=1)
+endif()
+set_target_properties(tpch_runner PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/bin
+    OUTPUT_NAME tpch_runner
+)
+
+add_executable(test_q13_q22
+    tests/test_q13_q22.cpp
+    ${CORE_SRCS}
+    ${ASMJIT_ALL_SRCS}
+)
+target_compile_definitions(test_q13_q22 PRIVATE ASMJIT_STATIC)
+target_include_directories(test_q13_q22 PRIVATE src/ ${ASMJIT_ROOT})
+if(CUDA_INCLUDE_DIR AND CUDA_DRIVER_LIB)
+    target_include_directories(test_q13_q22 PRIVATE ${CUDA_INCLUDE_DIR})
+    target_link_libraries(test_q13_q22 PRIVATE ${CUDA_DRIVER_LIB})
+    target_compile_definitions(test_q13_q22 PRIVATE HAVE_CUDA=1)
+endif()
+set_target_properties(test_q13_q22 PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/bin
+    OUTPUT_NAME test_q13_q22
 )

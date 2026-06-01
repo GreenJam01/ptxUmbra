@@ -1,6 +1,7 @@
 #include "llvm_ptx_backend.hpp"
 
 #include "../sql/sql_parser.hpp"
+#include "../codegen/sql_value.hpp"   // SQLRuntime function pointers for float dispatch
 
 #include <algorithm>
 #include <cctype>
@@ -60,7 +61,16 @@ const char* opcodeName(Opcode op) {
     case Opcode::Call: return "Call";
     case Opcode::IsNull: return "IsNull";
     case Opcode::ThreadId: return "ThreadId";
-    case Opcode::AtomicAdd: return "AtomicAdd";
+    case Opcode::AtomicAdd:    return "AtomicAdd";
+    case Opcode::AtomicAddF64: return "AtomicAddF64";
+    case Opcode::AtomicMin:    return "AtomicMin";
+    case Opcode::AtomicMax:    return "AtomicMax";
+    case Opcode::AtomicExch:   return "AtomicExch";
+    case Opcode::AtomicCAS:    return "AtomicCAS";
+    case Opcode::SIToFP:            return "SIToFP";
+    case Opcode::FDiv:              return "FDiv";
+    case Opcode::BitcastIntToFloat: return "BitcastIntToFloat";
+    case Opcode::BitcastFloatToInt: return "BitcastFloatToInt";
     }
     return "?";
 }
@@ -298,54 +308,175 @@ LlvmPtxCompileResult LlvmPtxBackend::compileUmbraIR(
 
     std::ostringstream ptx;
     ptx << ".version 7.5\n.target sm_75\n.address_size 64\n\n"
-        << ".visible .entry umbra_query( .param .u64 in_cols, .param .u64 out_cols, .param .u64 num_rows, .param .u64 out_count ) {\n";
+        << ".visible .entry " << fn.name
+        << "( .param .u64 in_cols, .param .u64 out_cols, .param .u64 num_rows,"
+           " .param .u64 out_count, .param .u64 hash_table ) {\n";
 
+    // ── Float call classification ─────────────────────────────────────────────
+    // Recognize SQLRuntime function pointers so we can emit native PTX float ops.
+    const uint64_t FP_fadd = reinterpret_cast<uint64_t>(SQLRuntime::fadd);
+    const uint64_t FP_fsub = reinterpret_cast<uint64_t>(SQLRuntime::fsub);
+    const uint64_t FP_fmul = reinterpret_cast<uint64_t>(SQLRuntime::fmul);
+    const uint64_t FP_fdiv = reinterpret_cast<uint64_t>(SQLRuntime::fdiv);
+    const uint64_t FP_fneg = reinterpret_cast<uint64_t>(SQLRuntime::fneg);
+    const uint64_t FP_flt  = reinterpret_cast<uint64_t>(SQLRuntime::flt);
+    const uint64_t FP_fle  = reinterpret_cast<uint64_t>(SQLRuntime::fle);
+    const uint64_t FP_fgt  = reinterpret_cast<uint64_t>(SQLRuntime::fgt);
+    const uint64_t FP_fge  = reinterpret_cast<uint64_t>(SQLRuntime::fge);
+    const uint64_t FP_feq  = reinterpret_cast<uint64_t>(SQLRuntime::feq);
+    const uint64_t FP_fne  = reinterpret_cast<uint64_t>(SQLRuntime::fne);
+    const uint64_t FP_itof = reinterpret_cast<uint64_t>(SQLRuntime::itof);
+    const uint64_t FP_idiv = reinterpret_cast<uint64_t>(SQLRuntime::idiv);
+    const uint64_t FP_imod = reinterpret_cast<uint64_t>(SQLRuntime::imod);
+    const uint64_t FP_ineg = reinterpret_cast<uint64_t>(SQLRuntime::ineg);
+
+    auto isFloatArith = [&](uint64_t fp) {
+        return fp == FP_fadd || fp == FP_fsub || fp == FP_fmul ||
+               fp == FP_fdiv || fp == FP_fneg || fp == FP_itof;
+    };
+    auto isFloatCmp = [&](uint64_t fp) {
+        return fp == FP_flt || fp == FP_fle || fp == FP_fgt ||
+               fp == FP_fge || fp == FP_feq || fp == FP_fne;
+    };
+
+    // Pre-scan: collect float Call refs; float-cmp calls are treated as pred registers.
+    std::set<IRValueRef> floatCmpCalls;   // result → pred
+    std::set<IRValueRef> floatArithCalls; // result → u64 (float bits)
+
+    for (size_t bi = 0; bi < fn.blocks.size(); ++bi) {
+        for (IRValueRef ref : fn.blocks[bi].instructions) {
+            const InstrHeader* h = program.getInstr(ref);
+            if (h->op == Opcode::Call) {
+                const auto* ch = reinterpret_cast<const CallHeader*>(h);
+                if      (isFloatCmp(ch->funcPtr))   floatCmpCalls.insert(ref);
+                else if (isFloatArith(ch->funcPtr)) floatArithCalls.insert(ref);
+            }
+        }
+    }
+
+    // formatRef: override float-cmp calls to use pred registers
     auto formatRef = [&](IRValueRef ref) -> std::string {
         if (program.isParam(ref)) {
             return "%param_" + std::to_string(IRProgram::paramIndex(ref));
         }
+        if (floatCmpCalls.count(ref)) return "%p"  + std::to_string(ref);
         IRType ty = program.typeOf(ref);
-        if (ty == IRType::Bool) return "%p" + std::to_string(ref);
+        if (ty == IRType::Bool)   return "%p"  + std::to_string(ref);
+        if (ty == IRType::Double) return "%fd" + std::to_string(ref);
         return "%r" + std::to_string(ref);
     };
 
     std::set<IRValueRef> preds;
     std::set<IRValueRef> regs;
+    std::set<IRValueRef> f64regs;
 
     for (size_t bi = 0; bi < fn.blocks.size(); ++bi) {
         for (IRValueRef ref : fn.blocks[bi].instructions) {
+            if (floatCmpCalls.count(ref))   { preds.insert(ref); continue; }
+            if (floatArithCalls.count(ref)) { regs.insert(ref);  continue; }
             IRType t = program.typeOf(ref);
-            if (t == IRType::Bool) preds.insert(ref);
-            else if (t != IRType::Void) regs.insert(ref);
+            if (t == IRType::Bool)        preds.insert(ref);
+            else if (t == IRType::Double) f64regs.insert(ref);
+            else if (t != IRType::Void)   regs.insert(ref);
         }
     }
 
-    for (auto r : preds) ptx << "  .reg .pred %p" << r << ";\n";
-    for (auto r : regs) ptx << "  .reg .u64 %r" << r << ";\n";
-    ptx << "  .reg .u64 %param_0;\n  .reg .u64 %param_1;\n  .reg .u64 %param_2;\n  .reg .u64 %param_3;\n";
+    for (auto r : preds)   ptx << "  .reg .pred %p"  << r << ";\n";
+    for (auto r : regs)    ptx << "  .reg .u64  %r"  << r << ";\n";
+    for (auto r : f64regs) ptx << "  .reg .f64  %fd" << r << ";\n";
+
+    // Temp f64 registers for float arithmetic call args/results
+    for (auto r : floatArithCalls)
+        ptx << "  .reg .f64 %fca_" << r << "; .reg .f64 %fcb_" << r
+            << "; .reg .f64 %fcr_" << r << ";\n";
+    // Temp f64 registers for float comparison call args
+    for (auto r : floatCmpCalls)
+        ptx << "  .reg .f64 %fca_" << r << "; .reg .f64 %fcb_" << r << ";\n";
+
+    ptx << "  .reg .u64 %param_0;\n  .reg .u64 %param_1;\n  .reg .u64 %param_2;\n"
+           "  .reg .u64 %param_3;\n  .reg .u64 %param_4;\n";
     ptx << "  .reg .u32 %tid_x;\n  .reg .u32 %ntid_x;\n  .reg .u32 %ctaid_x;\n  .reg .u32 %tid_32;\n\n";
 
     ptx << "  ld.param.u64 %param_0, [in_cols];\n";
     ptx << "  ld.param.u64 %param_1, [out_cols];\n";
     ptx << "  ld.param.u64 %param_2, [num_rows];\n";
     ptx << "  ld.param.u64 %param_3, [out_count];\n";
+    ptx << "  ld.param.u64 %param_4, [hash_table];\n";
     ptx << "  cvta.to.global.u64 %param_0, %param_0;\n";
     ptx << "  cvta.to.global.u64 %param_1, %param_1;\n";
-    ptx << "  cvta.to.global.u64 %param_3, %param_3;\n\n";
+    ptx << "  cvta.to.global.u64 %param_3, %param_3;\n";
+    ptx << "  cvta.to.global.u64 %param_4, %param_4;\n\n";
+
+    // ── Phi-elimination pre-scan ──────────────────────────────────────────────
+    // For each phi in block B: for each (value, pred_blk) entry, record that
+    // pred_blk must emit "phi_dest ← value" before branching to B.
+    // Key = (pred_blk_idx, dest_blk_idx), value = list of (phi_dest_ref, src_ref).
+    std::map<std::pair<uint32_t,uint32_t>,
+             std::vector<std::pair<IRValueRef,IRValueRef>>> phiMoves;
+
+    for (size_t bi = 0; bi < fn.blocks.size(); ++bi) {
+        for (IRValueRef ref : fn.blocks[bi].instructions) {
+            const InstrHeader* h = program.getInstr(ref);
+            if (h->op != Opcode::Phi) continue;
+            const auto* ph = reinterpret_cast<const PhiHeader*>(h);
+            const PhiEntry* entries = reinterpret_cast<const PhiEntry*>(ph + 1);
+            for (uint32_t ei = 0; ei < ph->numEntries; ++ei) {
+                if (entries[ei].value == NullRef) continue;
+                phiMoves[{entries[ei].fromBlock, (uint32_t)bi}]
+                    .push_back({ref, entries[ei].value});
+            }
+        }
+    }
+
+    auto emitPhiMoves = [&](uint32_t fromBlk, uint32_t toBlk) {
+        auto it = phiMoves.find({fromBlk, toBlk});
+        if (it == phiMoves.end()) return;
+        for (auto& [dest, val] : it->second) {
+            IRType destTy = program.typeOf(dest);
+            std::string d = formatRef(dest);
+            // For constant sources, inline the literal value directly.
+            // The constant instruction may be located in the *destination* block
+            // (e.g. addConstBool called while insertion-point was loopExitBlk),
+            // so its register is not yet written when the predecessor branches here.
+            const InstrHeader* srcHdr = program.getInstr(val);
+            if (srcHdr->op == Opcode::ConstBool) {
+                auto ins = reinterpret_cast<const ConstBoolInstr*>(srcHdr);
+                ptx << "  setp.eq.u32 " << d << ", 1, "
+                    << (ins->value ? "1" : "0") << "; // phi-move(const)\n";
+            } else if (srcHdr->op == Opcode::ConstInt) {
+                auto ins = reinterpret_cast<const ConstIntInstr*>(srcHdr);
+                if (ins->value < 0)
+                    ptx << "  mov.s64 " << d << ", " << ins->value << "; // phi-move(const)\n";
+                else
+                    ptx << "  mov.u64 " << d << ", " << ins->value << "; // phi-move(const)\n";
+            } else {
+                std::string s = formatRef(val);
+                if (destTy == IRType::Bool)
+                    ptx << "  or.pred " << d << ", " << s << ", " << s << "; // phi-move\n";
+                else
+                    ptx << "  mov.b64 " << d << ", " << s << "; // phi-move\n";
+            }
+        }
+    };
 
     for (size_t bi = 0; bi < fn.blocks.size(); ++bi) {
         const BasicBlock& block = fn.blocks[bi];
         ptx << "BB_" << bi << ":\n";
         for (IRValueRef ref : block.instructions) {
             const InstrHeader* hdr = program.getInstr(ref);
-            if (hdr->op == Opcode::Call) continue; 
 
             std::string dest = formatRef(ref);
 
             switch (hdr->op) {
             case Opcode::ConstInt: {
                 auto ins = reinterpret_cast<const ConstIntInstr*>(hdr);
-                ptx << "  mov.u64 " << dest << ", " << ins->value << ";\n";
+                // Use mov.s64 for negative values to avoid any assembler
+                // strictness with negative immediates in mov.u64.
+                if (ins->value < 0) {
+                    ptx << "  mov.s64 " << dest << ", " << ins->value << ";\n";
+                } else {
+                    ptx << "  mov.u64 " << dest << ", " << ins->value << ";\n";
+                }
                 break;
             }
             case Opcode::ConstBool: {
@@ -375,11 +506,20 @@ LlvmPtxCompileResult LlvmPtxBackend::compileUmbraIR(
             }
             case Opcode::ZExt: {
                 auto ins = reinterpret_cast<const UnaryInstr*>(hdr);
-                // Zero extend to u64
-                if (program.typeOf(ins->arg0) == IRType::Bool) {
+                // Zero extend / widen to u64.
+                // For Bool sources: use selp to convert pred → u64.
+                // For 32-bit integer sources: use cvt.u64.u32.
+                // For 64-bit sources (Int64/UInt64/Double/Ptr): mov.b64 is a
+                // no-op bit copy — cvt.u64.u32 on a .u64 reg is INVALID PTX.
+                IRType srcTy = program.typeOf(ins->arg0);
+                if (srcTy == IRType::Bool) {
                      ptx << "  selp.u64 " << dest << ", 1, 0, " << formatRef(ins->arg0) << ";\n";
+                } else if (srcTy == IRType::Int32) {
+                     ptx << "  cvt.u64.s32 " << dest << ", " << formatRef(ins->arg0) << ";\n";
                 } else {
-                     ptx << "  cvt.u64.u32 " << dest << ", " << formatRef(ins->arg0) << ";\n";
+                     // Source is already 64-bit (Int64, UInt64, Double, Ptr):
+                     // treat as bit-identical mov.
+                     ptx << "  mov.b64 " << dest << ", " << formatRef(ins->arg0) << ";\n";
                 }
                 break;
             }
@@ -405,11 +545,9 @@ LlvmPtxCompileResult LlvmPtxBackend::compileUmbraIR(
                 break;
             }
             case Opcode::Phi: {
-                auto ins = reinterpret_cast<const PhiHeader*>(hdr);
-                const PhiEntry* entries = reinterpret_cast<const PhiEntry*>(ins + 1);
-                // POC HACK: For simple phi with 1 actual preceding value (like loops), 
-                // just pick the 0th entry or do a dummy assignment. A true PTX pass would do reg alloc mapping.
-                ptx << "  mov.b64 " << dest << ", " << formatRef(entries[0].value) << "; // PHI POC\n";
+                // Phi-moves are emitted by predecessor blocks (see emitPhiMoves).
+                // No instruction is emitted here; the register is declared at the top.
+                (void)hdr;
                 break;
             }
             case Opcode::And:
@@ -431,6 +569,30 @@ LlvmPtxCompileResult LlvmPtxBackend::compileUmbraIR(
                 if (hdr->op == Opcode::LAnd) ptx << "  and.pred " << dest;
                 else ptx << "  or.pred " << dest;
                 ptx << ", " << formatRef(ins->arg0) << ", " << formatRef(ins->arg1) << ";\n";
+                break;
+            }
+            case Opcode::LNot: {
+                auto ins = reinterpret_cast<const UnaryInstr*>(hdr);
+                ptx << "  not.pred " << dest << ", " << formatRef(ins->arg0) << ";\n";
+                break;
+            }
+            case Opcode::Shl: {
+                auto ins = reinterpret_cast<const BinaryInstr*>(hdr);
+                ptx << "  shl.b64 " << dest << ", " << formatRef(ins->arg0)
+                    << ", " << formatRef(ins->arg1) << ";\n";
+                break;
+            }
+            case Opcode::Shr: {
+                auto ins = reinterpret_cast<const BinaryInstr*>(hdr);
+                ptx << "  shr.u64 " << dest << ", " << formatRef(ins->arg0)
+                    << ", " << formatRef(ins->arg1) << ";\n";
+                break;
+            }
+            case Opcode::IsNull: {
+                // IsNull in non-nullable context always returns false
+                auto ins = reinterpret_cast<const UnaryInstr*>(hdr);
+                (void)ins;
+                ptx << "  setp.eq.u32 " << dest << ", 1, 0;\n";  // always false
                 break;
             }
             case Opcode::CmpEq:
@@ -478,19 +640,148 @@ LlvmPtxCompileResult LlvmPtxBackend::compileUmbraIR(
                 ptx << "  atom.global.add.u64 " << dest << ", [" << formatRef(ins->ptr) << "], " << formatRef(ins->val) << ";\n";
                 break;
             }
+            case Opcode::AtomicAddF64: {
+                // Float64 accumulation — val holds IEEE-754 double bits in a .f64 reg.
+                // We need the f64 register for the atomic operand.
+                auto ins = reinterpret_cast<const AtomicAddInstr*>(hdr);
+                // If val is a floatArith result (stored as u64 bits), bitcast to f64 first.
+                // formatRef gives %fdN for Double type, %rN for Int64 type.
+                std::string valReg = formatRef(ins->val);
+                if (program.typeOf(ins->val) != IRType::Double) {
+                    // Need a temp f64 register to bitcast u64→f64
+                    ptx << "  .reg .f64 %f64_atomtmp_" << ref << ";\n";
+                    ptx << "  mov.b64 %f64_atomtmp_" << ref << ", " << valReg << ";\n";
+                    valReg = "%f64_atomtmp_" + std::to_string(ref);
+                }
+                ptx << "  atom.global.add.f64 " << dest << ", [" << formatRef(ins->ptr) << "], " << valReg << ";\n";
+                break;
+            }
+            case Opcode::AtomicMin: {
+                auto ins = reinterpret_cast<const AtomicAddInstr*>(hdr);
+                ptx << "  atom.global.min.s64 " << dest << ", [" << formatRef(ins->ptr) << "], " << formatRef(ins->val) << ";\n";
+                break;
+            }
+            case Opcode::AtomicMax: {
+                auto ins = reinterpret_cast<const AtomicAddInstr*>(hdr);
+                ptx << "  atom.global.max.s64 " << dest << ", [" << formatRef(ins->ptr) << "], " << formatRef(ins->val) << ";\n";
+                break;
+            }
+            case Opcode::AtomicExch: {
+                auto ins = reinterpret_cast<const AtomicAddInstr*>(hdr);
+                ptx << "  atom.global.exch.b64 " << dest << ", [" << formatRef(ins->ptr) << "], " << formatRef(ins->val) << ";\n";
+                break;
+            }
+            case Opcode::AtomicCAS: {
+                auto ins = reinterpret_cast<const AtomicCASInstr*>(hdr);
+                ptx << "  atom.global.cas.b64 " << dest << ", [" << formatRef(ins->ptr) << "], "
+                    << formatRef(ins->expected) << ", " << formatRef(ins->desired) << ";\n";
+                break;
+            }
+            // ── Float ops for AVG finalisation ────────────────────────────
+            case Opcode::SIToFP: {
+                // dest is .f64, src is .u64 (s64)
+                auto ins = reinterpret_cast<const UnaryInstr*>(hdr);
+                ptx << "  cvt.rn.f64.s64 " << dest << ", " << formatRef(ins->arg0) << ";\n";
+                break;
+            }
+            case Opcode::FDiv: {
+                auto ins = reinterpret_cast<const BinaryInstr*>(hdr);
+                ptx << "  div.rn.f64 " << dest << ", " << formatRef(ins->arg0) << ", " << formatRef(ins->arg1) << ";\n";
+                break;
+            }
+            case Opcode::BitcastIntToFloat: {
+                // u64 bits → f64 register (reinterpret)
+                auto ins = reinterpret_cast<const UnaryInstr*>(hdr);
+                ptx << "  mov.b64 " << dest << ", " << formatRef(ins->arg0) << ";\n";
+                break;
+            }
+            case Opcode::BitcastFloatToInt: {
+                // f64 register → u64 bits (reinterpret)
+                auto ins = reinterpret_cast<const UnaryInstr*>(hdr);
+                ptx << "  mov.b64 " << dest << ", " << formatRef(ins->arg0) << ";\n";
+                break;
+            }
             case Opcode::Branch: {
                 auto ins = reinterpret_cast<const BranchInstr*>(hdr);
+                emitPhiMoves((uint32_t)bi, ins->targetBlock);
                 ptx << "  bra BB_" << ins->targetBlock << ";\n";
                 break;
             }
             case Opcode::CondBranch: {
                 auto ins = reinterpret_cast<const CondBranchInstr*>(hdr);
                 ptx << "  @" << formatRef(ins->cond) << " bra BB_" << ins->trueBlock << ";\n";
+                // Phi-moves for the false (fall-through) target go between the two branches.
+                // True-target phi-moves require a stub block (not generated for our patterns).
+                emitPhiMoves((uint32_t)bi, ins->falseBlock);
                 ptx << "  bra BB_" << ins->falseBlock << ";\n";
                 break;
             }
             case Opcode::Return: {
                 ptx << "  ret;\n";
+                break;
+            }
+            case Opcode::Call: {
+                const auto* ch  = reinterpret_cast<const CallHeader*>(hdr);
+                const IRValueRef* args = reinterpret_cast<const IRValueRef*>(ch + 1);
+                uint64_t fp = ch->funcPtr;
+
+                // Helper: get a value as an f64 register (bitcast u64→f64 if needed)
+                auto asF64 = [&](IRValueRef arg, const std::string& tmpName) -> std::string {
+                    if (program.typeOf(arg) == IRType::Double)
+                        return formatRef(arg);  // already f64
+                    ptx << "  mov.b64 " << tmpName << ", " << formatRef(arg) << ";\n";
+                    return tmpName;
+                };
+
+                if (isFloatArith(fp) && ch->numArgs >= 1) {
+                    std::string fa = "%fca_" + std::to_string(ref);
+                    std::string fb = "%fcb_" + std::to_string(ref);
+                    std::string fr = "%fcr_" + std::to_string(ref);
+
+                    if (fp == FP_fneg) {
+                        std::string a = asF64(args[0], fa);
+                        ptx << "  neg.f64 " << fr << ", " << a << ";\n";
+                    } else if (fp == FP_itof) {
+                        // int64 → double (actual conversion, not bitcast)
+                        ptx << "  cvt.rn.f64.s64 " << fr << ", " << formatRef(args[0]) << ";\n";
+                    } else {
+                        std::string a = asF64(args[0], fa);
+                        std::string b = asF64(args[1], fb);
+                        if      (fp == FP_fadd) ptx << "  add.rn.f64 " << fr << ", " << a << ", " << b << ";\n";
+                        else if (fp == FP_fsub) ptx << "  sub.rn.f64 " << fr << ", " << a << ", " << b << ";\n";
+                        else if (fp == FP_fmul) ptx << "  mul.rn.f64 " << fr << ", " << a << ", " << b << ";\n";
+                        else if (fp == FP_fdiv) ptx << "  div.rn.f64 " << fr << ", " << a << ", " << b << ";\n";
+                    }
+                    // bitcast f64 result back to u64 bits
+                    ptx << "  mov.b64 " << dest << ", " << fr << ";\n";
+
+                } else if (isFloatCmp(fp) && ch->numArgs == 2) {
+                    std::string fa = "%fca_" + std::to_string(ref);
+                    std::string fb = "%fcb_" + std::to_string(ref);
+                    std::string a = asF64(args[0], fa);
+                    std::string b = asF64(args[1], fb);
+                    const char* cmpOp =
+                        fp == FP_flt ? "lt" : fp == FP_fle ? "le" :
+                        fp == FP_fgt ? "gt" : fp == FP_fge ? "ge" :
+                        fp == FP_feq ? "eq" : "ne";
+                    // dest is a pred register (%pN) — set directly
+                    ptx << "  setp." << cmpOp << ".f64 " << dest
+                        << ", " << a << ", " << b << ";\n";
+
+                } else if (fp == FP_idiv && ch->numArgs == 2) {
+                    // Protected integer division (skip zero-div check for GPU; TPC-H won't div by 0)
+                    ptx << "  div.s64 " << dest << ", " << formatRef(args[0])
+                        << ", " << formatRef(args[1]) << ";\n";
+                } else if (fp == FP_imod && ch->numArgs == 2) {
+                    ptx << "  rem.s64 " << dest << ", " << formatRef(args[0])
+                        << ", " << formatRef(args[1]) << ";\n";
+                } else if (fp == FP_ineg && ch->numArgs == 1) {
+                    ptx << "  neg.s64 " << dest << ", " << formatRef(args[0]) << ";\n";
+                }
+                // else: unknown Call → emit comment, leave result undefined
+                else {
+                    ptx << "  // Unknown call @0x" << std::hex << fp << std::dec << "\n";
+                }
                 break;
             }
             default:

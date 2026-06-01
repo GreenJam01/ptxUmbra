@@ -319,6 +319,75 @@ SQLValue QueryPlanner::evalExpr(const Expr* e, ConsumerScope& scope) {
 
     case ExprKind::InList: {
         const InListExpr* il = e->inList.get();
+
+        // ── Special case: substring(col FROM n FOR m) IN (str_list) ────────────
+        // The GPU PTX backend cannot call the CPU-side substringFn proxy at
+        // kernel runtime. Use the same plan-time enumeration trick as LIKE:
+        // iterate all strings in the source column's dict, compute the substring
+        // for each, check membership in the IN-list, and emit an OR chain of
+        // equality tests on the *original* column hash.
+        if (il->value->kind == ExprKind::Substring) {
+            const SubstringExpr* se = il->value->substringExpr.get();
+            // Collect the literal string values from the IN list
+            std::vector<std::string> inLiterals;
+            for (auto& lit : il->list) {
+                if (lit->kind == ExprKind::StrLiteral)
+                    inLiterals.push_back(lit->strVal);
+            }
+            // Find the source column's string dictionary
+            const Expr* colExpr = se->value.get();
+            std::string alias = (colExpr->kind == ExprKind::ColumnRef)
+                                ? resolveAlias(colExpr->colRef) : "";
+            const InMemoryTable* srcTbl = nullptr;
+            if (!alias.empty()) {
+                auto it = aliasTables.find(alias);
+                if (it != aliasTables.end()) srcTbl = it->second;
+            }
+            // Enumerate original strings whose substring is in the IN list.
+            // Also populate substringExpandCache_ so the SELECT Substring
+            // expression can reuse this mapping without re-enumerating all strings.
+            std::vector<int64_t> matchHashes;
+            if (srcTbl && srcTbl->strings && colExpr->kind == ExprKind::ColumnRef) {
+                std::string cacheKey = alias + ":"
+                    + colExpr->colRef.colName + ":"
+                    + std::to_string(se->from1) + ":"
+                    + std::to_string(se->len);
+                auto& cacheMap = substringExpandCache_[cacheKey];
+                for (auto& [hash, str] : *srcTbl->strings) {
+                    size_t from0 = (se->from1 > 0) ? (size_t)(se->from1 - 1) : 0;
+                    std::string sub = (from0 < str.size())
+                        ? str.substr(from0, (size_t)se->len) : "";
+                    for (auto& lit : inLiterals) {
+                        if (sub == lit) {
+                            int64_t h = static_cast<int64_t>(hash);
+                            matchHashes.push_back(h);
+                            // Intern the substring string so the output printer can
+                            // display it, and record srcHash → subHash for the
+                            // SELECT Substring expression to reuse.
+                            catalog.internString(sub);
+                            cacheMap[h] = static_cast<int64_t>(plannerFnv1a(sub));
+                            break;
+                        }
+                    }
+                }
+            }
+            SQLValue colVal = evalExpr(colExpr, scope);
+            if (matchHashes.empty()) {
+                IRValueRef r = ctx.codegen.emitConstBool(il->negated);
+                return {r, NullRef, SQLType::Bool, &ctx.codegen};
+            }
+            auto emitH = [&](int64_t h) {
+                SQLValue hv = makeIntSQLValue(ctx.codegen, h);
+                return colVal.eq(hv).valueRef;
+            };
+            IRValueRef acc2 = emitH(matchHashes[0]);
+            for (size_t i = 1; i < matchHashes.size(); ++i)
+                acc2 = ctx.codegen.emitBinary(Opcode::LOr, IRType::Bool, acc2, emitH(matchHashes[i]));
+            if (il->negated)
+                acc2 = ctx.codegen.emitUnary(Opcode::LNot, IRType::Bool, acc2);
+            return {acc2, NullRef, SQLType::Bool, &ctx.codegen};
+        }
+        // ── General case ──────────────────────────────────────────────────────
         SQLValue val = evalExpr(il->value.get(), scope);
         if (il->list.empty()) {
             IRValueRef r = ctx.codegen.emitConstBool(il->negated);
@@ -413,9 +482,106 @@ SQLValue QueryPlanner::evalExpr(const Expr* e, ConsumerScope& scope) {
     }
 
     case ExprKind::Substring: {
-        // SUBSTRING(val FROM n FOR m) — calls rtSubstring at JIT time via a proxy.
+        // SUBSTRING(val FROM n FOR m)
+        // The GPU PTX backend cannot call the substringFn CPU proxy.
+        // Whenever the source column has a known string dictionary, we expand
+        // the expression at plan time: enumerate every string in the dict,
+        // compute its substring, and emit:
+        //
+        //   result = Σ_i  ZExt(col == src_hash_i) * dst_hash_i
+        //
+        // Rows with distinct source hashes are mutually exclusive, so at most
+        // one term contributes a non-zero value.  The resulting integer is the
+        // FNV-1a hash of the substring — identical to what the CPU proxy returns.
+        // We also intern each distinct substring string so the output printer
+        // can look it up from catalog.runtimeStrings.
         const SubstringExpr* se = e->substringExpr.get();
         SQLValue baseVal = evalExpr(se->value.get(), scope);
+
+        if (baseVal.sqlType == SQLType::Varchar) {
+            const std::string alias = (se->value->kind == ExprKind::ColumnRef)
+                ? resolveAlias(se->value->colRef) : "";
+
+            // ── Fast path: use the cache built by an InList/Substring WHERE expansion ──
+            // This only emits comparisons for hashes that map to a known target
+            // substring, keeping the generated kernel much smaller.
+            if (!alias.empty() && se->value->kind == ExprKind::ColumnRef) {
+                std::string cacheKey = alias + ":"
+                    + se->value->colRef.colName + ":"
+                    + std::to_string(se->from1) + ":"
+                    + std::to_string(se->len);
+                auto cacheIt = substringExpandCache_.find(cacheKey);
+                if (cacheIt != substringExpandCache_.end() && !cacheIt->second.empty()) {
+                    // Strings were already interned during the InList expansion.
+                    // Group by destination hash and emit the CASE expression.
+                    std::unordered_map<int64_t, std::vector<int64_t>> dstToSrcs;
+                    for (auto& [srcH, dstH] : cacheIt->second)
+                        dstToSrcs[dstH].push_back(srcH);
+
+                    IRValueRef result = ctx.codegen.emitConstInt(0LL, IRType::Int64);
+                    for (auto& [dstHash, srcs] : dstToSrcs) {
+                        if (dstHash == 0) continue;
+                        IRValueRef cond = ctx.codegen.emitConstBool(false);
+                        for (int64_t srcH : srcs) {
+                            IRValueRef hv = ctx.codegen.emitConstInt(srcH, IRType::Int64);
+                            IRValueRef eq = ctx.codegen.emitBinary(
+                                Opcode::CmpEq, IRType::Bool, baseVal.valueRef, hv);
+                            cond = ctx.codegen.emitBinary(Opcode::LOr, IRType::Bool, cond, eq);
+                        }
+                        IRValueRef ext = ctx.codegen.emitUnary(Opcode::ZExt, IRType::Int64, cond);
+                        IRValueRef dstHV = ctx.codegen.emitConstInt(dstHash, IRType::Int64);
+                        IRValueRef contrib = ctx.codegen.emitBinary(
+                            Opcode::Mul, IRType::Int64, ext, dstHV);
+                        result = ctx.codegen.emitBinary(Opcode::Add, IRType::Int64, result, contrib);
+                    }
+                    return {result, NullRef, SQLType::Varchar, &ctx.codegen};
+                }
+            }
+
+            // ── Slow path: full enumeration of source column's string dictionary ──
+            const InMemoryTable* srcTbl = nullptr;
+            if (!alias.empty()) {
+                auto it = aliasTables.find(alias);
+                if (it != aliasTables.end()) srcTbl = it->second;
+            }
+            if (srcTbl && srcTbl->strings) {
+                size_t from0 = (se->from1 > 0) ? (size_t)(se->from1 - 1) : 0;
+
+                // Group source hashes by the destination (substring) hash
+                // so each group emits a single OR-chain + one contribution term.
+                std::unordered_map<int64_t, std::vector<int64_t>> dstToSrcs;
+                for (auto& [hash, str] : *srcTbl->strings) {
+                    std::string sub = (from0 < str.size())
+                        ? str.substr(from0, (size_t)se->len) : "";
+                    int64_t subHash = static_cast<int64_t>(plannerFnv1a(sub));
+                    catalog.internString(sub);   // visible to output printer
+                    dstToSrcs[subHash].push_back(static_cast<int64_t>(hash));
+                }
+
+                // Emit: result = 0 + Σ (ZExt(OR(col == h_j)) * dstHash)
+                IRValueRef result = ctx.codegen.emitConstInt(0LL, IRType::Int64);
+                for (auto& [dstHash, srcs] : dstToSrcs) {
+                    if (dstHash == 0) continue;  // empty-string group contributes 0
+
+                    // OR-chain over all source hashes that map to this substring
+                    IRValueRef cond = ctx.codegen.emitConstBool(false);
+                    for (int64_t srcH : srcs) {
+                        IRValueRef hv = ctx.codegen.emitConstInt(srcH, IRType::Int64);
+                        IRValueRef eq = ctx.codegen.emitBinary(
+                            Opcode::CmpEq, IRType::Bool, baseVal.valueRef, hv);
+                        cond = ctx.codegen.emitBinary(Opcode::LOr, IRType::Bool, cond, eq);
+                    }
+                    IRValueRef ext = ctx.codegen.emitUnary(Opcode::ZExt, IRType::Int64, cond);
+                    IRValueRef dstHV = ctx.codegen.emitConstInt(dstHash, IRType::Int64);
+                    IRValueRef contrib = ctx.codegen.emitBinary(
+                        Opcode::Mul, IRType::Int64, ext, dstHV);
+                    result = ctx.codegen.emitBinary(Opcode::Add, IRType::Int64, result, contrib);
+                }
+                return {result, NullRef, SQLType::Varchar, &ctx.codegen};
+            }
+        }
+
+        // ── Fall back: CPU-side substringFn proxy (not GPU-safe) ─────────────
         using SubstringFn = int64_t(*)(SQLCatalog*, int64_t, int64_t, int64_t);
         static SubstringFn substringFn = [](SQLCatalog* cat, int64_t hv,
                                              int64_t from1, int64_t len) -> int64_t {
@@ -428,11 +594,11 @@ SQLValue QueryPlanner::evalExpr(const Expr* e, ConsumerScope& scope) {
             reinterpret_cast<int64_t>(&catalog), IRType::Ptr);
         IRValueRef from1C  = ctx.codegen.prog.addConstInt(se->from1, IRType::Int64);
         IRValueRef lenC    = ctx.codegen.prog.addConstInt(se->len,   IRType::Int64);
-        IRValueRef result  = ctx.codegen.prog.addCall(
+        IRValueRef substResult  = ctx.codegen.prog.addCall(
             IRType::Int64,
             reinterpret_cast<uint64_t>(substringFn),
             {catPtr, baseVal.valueRef, from1C, lenC});
-        return {result, NullRef, SQLType::Varchar, &ctx.codegen};
+        return {substResult, NullRef, SQLType::Varchar, &ctx.codegen};
     }
 
     case ExprKind::Case: {
