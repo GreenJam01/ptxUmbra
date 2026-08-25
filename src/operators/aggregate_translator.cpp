@@ -402,14 +402,83 @@ void AggregateTranslator::consumeChild(ConsumerScope& scope) {
         case AggKind::CountStar:
             prog.addAtomicAdd(accPtr, aggArgVals[ai].valueRef);
             break;
-        case AggKind::Count:
-        case AggKind::CountDistinct: {
+        case AggKind::Count: {
             IRValueRef nullSentinel = prog.addConstInt(
                 std::numeric_limits<int64_t>::min(), IRType::Int64);
             IRValueRef isNotNull = prog.addBinary(Opcode::CmpNe, IRType::Bool,
                                                   aggArgVals[ai].valueRef, nullSentinel);
             IRValueRef increment = prog.addUnary(Opcode::ZExt, IRType::Int64, isNotNull);
             prog.addAtomicAdd(accPtr, increment);
+            break;
+        }
+        case AggKind::CountDistinct: {
+            // Deduplicated count via DIST_HT (param[4] + DIST_HT_BASE_OFFSET).
+            // Composite key = (groupSlotIdx * BIG_PRIME) XOR distinctValue, guaranteed != 0.
+            // CAS(slot, 0, key): success → new pair → increment accPtr.
+            // Existing (old==key) or collision → advance slot and retry.
+            IRValueRef slotIdent = (slotIdxPhi != NullRef)
+                ? slotIdxPhi : prog.addConstInt(0LL, IRType::Int64);
+
+            IRValueRef prime    = prog.addConstInt((int64_t)0x9e3779b97f4a7c15ULL, IRType::Int64);
+            IRValueRef scramble = prog.addBinary(Opcode::Mul, IRType::Int64, slotIdent, prime);
+            IRValueRef dKey     = prog.addBinary(Opcode::Xor, IRType::Int64,
+                                                  scramble, aggArgVals[ai].valueRef);
+            IRValueRef dIsZ     = prog.addBinary(Opcode::CmpEq, IRType::Bool, dKey,
+                                                  prog.addConstInt(0LL, IRType::Int64));
+            IRValueRef dKeyNZ   = prog.addBinary(Opcode::Or, IRType::Int64, dKey,
+                                                  prog.addUnary(Opcode::ZExt, IRType::Int64, dIsZ));
+
+            IRValueRef dHtPtr  = prog.addGEP(
+                IRProgram::paramRef(prog.currentFnIdx, 4),
+                prog.addConstInt(DIST_HT_BASE_OFFSET, IRType::Int64));
+            IRValueRef dMask   = prog.addConstInt(DIST_HT_CAPACITY - 1, IRType::Int64);
+            IRValueRef dInit   = prog.addBinary(Opcode::And, IRType::Int64, dKeyNZ, dMask);
+
+            // Block layout:
+            //   <cur> → dPrbBlk
+            //   dPrbBlk: PHI slot, CAS probe → dFndBlk (empty|same) | dNxtBlk (collision)
+            //   dFndBlk: if empty → dNewBlk; else → dDoneBlk (already counted)
+            //   dNewBlk: AtomicAdd(accPtr, 1) → dDoneBlk
+            //   dNxtBlk: advance slot, patch phi → dPrbBlk
+            //   dDoneBlk: [continue with next accumulator]
+            uint32_t dCurBlk  = prog.currentBlkIdx;
+            uint32_t dPrbBlk  = prog.addBlock("dist_probe");
+            uint32_t dFndBlk  = prog.addBlock("dist_found");
+            uint32_t dNewBlk  = prog.addBlock("dist_new");
+            uint32_t dNxtBlk  = prog.addBlock("dist_nxt");
+            uint32_t dDoneBlk = prog.addBlock("dist_done");
+
+            prog.addBranch(dPrbBlk);
+            prog.setInsertionPoint(prog.currentFnIdx, dPrbBlk);
+
+            IRValueRef dSlotPhi = prog.addPhi(IRType::Int64, {{dInit, dCurBlk}, {NullRef, 0}});
+            IRValueRef dBOff   = prog.addBinary(Opcode::Mul, IRType::Int64, dSlotPhi,
+                                                 prog.addConstInt(8LL, IRType::Int64));
+            IRValueRef dPtr    = prog.addGEP(dHtPtr, dBOff);
+            IRValueRef dOld    = prog.addAtomicCAS(dPtr,
+                                                    prog.addConstInt(0LL, IRType::Int64), dKeyNZ);
+            IRValueRef dEmpty  = prog.addBinary(Opcode::CmpEq, IRType::Bool, dOld,
+                                                 prog.addConstInt(0LL, IRType::Int64));
+            IRValueRef dSame   = prog.addBinary(Opcode::CmpEq, IRType::Bool, dOld, dKeyNZ);
+            IRValueRef dStop   = prog.addBinary(Opcode::LOr, IRType::Bool, dEmpty, dSame);
+            prog.addCondBranch(dStop, dFndBlk, dNxtBlk);
+
+            prog.setInsertionPoint(prog.currentFnIdx, dFndBlk);
+            prog.addCondBranch(dEmpty, dNewBlk, dDoneBlk);
+
+            prog.setInsertionPoint(prog.currentFnIdx, dNewBlk);
+            prog.addAtomicAdd(accPtr, prog.addConstInt(1LL, IRType::Int64));
+            prog.addBranch(dDoneBlk);
+
+            prog.setInsertionPoint(prog.currentFnIdx, dNxtBlk);
+            IRValueRef dNext = prog.addBinary(Opcode::And, IRType::Int64,
+                prog.addBinary(Opcode::Add, IRType::Int64, dSlotPhi,
+                               prog.addConstInt(1LL, IRType::Int64)),
+                dMask);
+            prog.patchPhiEntry(dSlotPhi, 1, dNext, dNxtBlk);
+            prog.addBranch(dPrbBlk);
+
+            prog.setInsertionPoint(prog.currentFnIdx, dDoneBlk);
             break;
         }
         case AggKind::Avg: {

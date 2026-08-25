@@ -10,12 +10,18 @@
 #include <vector>
 
 // ── Shared GPU HT buffer layout (param[4] in every kernel) ──────────────────────
-// [0 .. AGG_HT_BASE_OFFSET)       join HT region  (up to 8 joins × 128 MB each)
-// [AGG_HT_BASE_OFFSET .. total)   agg HT region   (AGG_HT_CAPACITY slots)
-static constexpr int64_t AGG_HT_CAPACITY    = 1 << 21;                // 2097152 slots (SF1 Q18 ~1.5M groups)
+// [0 .. AGG_HT_BASE_OFFSET)               join HT region (up to 8 joins × 128 MB)
+// [AGG_HT_BASE_OFFSET .. DIST_HT_BASE)    agg HT region  (AGG_HT_CAPACITY slots)
+// [DIST_HT_BASE .. DIST_HT_BASE+DIST_SIZE] distinct HT   (DIST_HT_CAPACITY slots)
+static constexpr int64_t AGG_HT_CAPACITY    = 1 << 21;                // 2 097 152 slots
 static constexpr int64_t AGG_HT_BASE_OFFSET = 1024LL * 1024 * 1024;  // 1 GB (8 × 128 MB)
-// Agg HT: 2M slots × up to ~20 fields × 8 bytes ≈ 320 MB; reserve 512 MB
-static constexpr int64_t GPU_HT_TOTAL_BYTES = 1024LL * 1024 * 1024 + 512LL * 1024 * 1024;
+// Agg HT: 2M slots × up to ~20 fields × 8 bytes ≈ 320 MB; reserve 512 MB headroom.
+// DIST_HT sits immediately after the 512 MB agg region.
+// Each DIST_HT slot stores a non-zero composite key (slotIdx*PRIME XOR distinctValue).
+// 0 = empty. CAS(slot, 0, key) inserts; success → increment distinct count.
+static constexpr int64_t DIST_HT_CAPACITY   = 1 << 23;                // 8 388 608 slots = 64 MB
+static constexpr int64_t DIST_HT_BASE_OFFSET = AGG_HT_BASE_OFFSET + 512LL * 1024 * 1024; // 1.5 GB
+static constexpr int64_t GPU_HT_TOTAL_BYTES  = DIST_HT_BASE_OFFSET + DIST_HT_CAPACITY * 8LL; // ~1.56 GB
 #include <unordered_map>
 #include <unordered_set>
 #include <functional>

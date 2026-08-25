@@ -16,13 +16,17 @@
 // ── GPU join HT layout constants (shared between hash_join_translator and sql_runner) ──
 // param[4] join region: [0..HJ_CAPACITY*8) = head array; [HJ_POOL_CTR_OFF] = counter;
 // [HJ_POOL_START..] = row pool (key0..keyK, pay0..payP, next each × 8 bytes).
-static constexpr int64_t HJ_CAPACITY     = 1024;
-static constexpr int64_t HJ_POOL_CTR_OFF = HJ_CAPACITY * 8;      // 8192
-static constexpr int64_t HJ_POOL_START   = HJ_CAPACITY * 8 + 8;  // 8200
+//
+// HJ_CAPACITY = 1<<20 (1M buckets): at SF0.1 lineitem (600K rows) the average chain
+// length becomes ~0.6, eliminating the 5000-element chains from the old 1024-bucket layout.
+// Head array = 8 MB; pool starts at 8 MB; 120 MB remain for records (≫ SF0.1 needs).
+static constexpr int64_t HJ_CAPACITY     = 1 << 20;              // 1 048 576 buckets
+static constexpr int64_t HJ_POOL_CTR_OFF = HJ_CAPACITY * 8;      // 8 MB
+static constexpr int64_t HJ_POOL_START   = HJ_CAPACITY * 8 + 8;  // 8 MB + 8 bytes
 
 // Each join gets its own 128 MB region inside param[4].  Up to 8 joins fit before
 // the agg HT region at AGG_HT_BASE_OFFSET (1 GB in aggregate_translator.hpp).
-// 128 MB accommodates a 600K-row lineitem build side with all 16 columns × 8 bytes/field.
+// Pool capacity: (128 MB - 8 MB head array) / avg_row_bytes ≈ 3M rows for 5-field rows.
 static constexpr int64_t PER_JOIN_HT_BYTES = 128LL * 1024 * 1024;
 
 // Runtime hash table entry (precompiled, called via proxy)
